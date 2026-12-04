@@ -139,11 +139,14 @@ final class GlobalInputController {
         guard delta != 0 else { return }
         NotificationCenter.default.post(
             name: .galeVolumeWheel, object: nil,
-            userInfo: ["delta": delta * 6]     // 拖动位移放大到与滚轮同量级
+            userInfo: ["delta": delta * 6, "isMiddleDrag": true]
         )
     }
 
     private func middleDragEnd() {
+        if lastMiddleY != nil {
+            NotificationCenter.default.post(name: .galeVolumeWheelEnd, object: nil)
+        }
         lastMiddleY = nil
     }
 }
@@ -151,6 +154,8 @@ final class GlobalInputController {
 extension Notification.Name {
     /// 窗口级滚轮请求调整音量（纵向滚轮 / 中键拖动）
     static let galeVolumeWheel = Notification.Name("com.kevin.galeplayer.volumeWheel")
+    /// 中键拖动结束，冲刷最终音量
+    static let galeVolumeWheelEnd = Notification.Name("com.kevin.galeplayer.volumeWheelEnd")
     /// 窗口级滚轮请求跳转进度（横向滚轮 / ⇧+纵向）
     static let galeSeekWheel = Notification.Name("com.kevin.galeplayer.seekWheel")
 }

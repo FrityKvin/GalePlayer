@@ -3,9 +3,58 @@ import SwiftUI
 import UniformTypeIdentifiers
 import GaleCore
 
+/// 统一拖放 URL 收集器：严格按 Finder 传入 `providers` 索引保序，并在全部解析完成后单次回调。
+enum DropURLCollector {
+    private final class SlotBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slots: [URL?]
+
+        init(count: Int) {
+            slots = [URL?](repeating: nil, count: count)
+        }
+
+        func set(_ url: URL, at index: Int) {
+            lock.lock()
+            slots[index] = url
+            lock.unlock()
+        }
+
+        func orderedURLs() -> [URL] {
+            lock.lock(); defer { lock.unlock() }
+            return slots.compactMap { $0 }
+        }
+    }
+
+    static func collect(from providers: [NSItemProvider], completion: @escaping @MainActor ([URL]) -> Void) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier("public.file-url") }
+        guard !fileProviders.isEmpty else { return false }
+
+        let group = DispatchGroup()
+        let box = SlotBox(count: fileProviders.count)
+
+        for (index, provider) in fileProviders.enumerated() {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                defer { group.leave() }
+                guard let url else { return }
+                box.set(url, at: index)
+            }
+        }
+
+        group.notify(queue: .main) {
+            let ordered = box.orderedURLs()
+            guard !ordered.isEmpty else { return }
+            MainActor.assumeIsolated {
+                completion(ordered)
+            }
+        }
+        return true
+    }
+}
+
 /// 右侧面板：播放列表 / 关键帧两个标签页。
-/// 播放列表侧栏（播放列表 + 关键帧两个标签）。
 struct SidebarPanel: View {
+    let core: PlayerCore
     @Binding var tab: SidebarTab
     @Binding var visible: Bool
 
@@ -24,7 +73,7 @@ struct SidebarPanel: View {
 
             switch tab {
             case .playlist:
-                PlaylistPanel()
+                PlaylistPanel(core: core)
             case .chapters:
                 ChapterPanel()
             }
@@ -37,13 +86,14 @@ struct SidebarPanel: View {
 // MARK: - 播放列表
 
 struct PlaylistPanel: View {
-    @EnvironmentObject private var core: PlayerCore
+    /// 只用于派发动作（非 @EnvironmentObject），避免音量/loading/章节变化触发千行列表重算。
+    let core: PlayerCore
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var selectionState: PlaybackSelectionState
+
     @State private var selection: PlaylistNode.ID?
-    /// 自动展开的文件夹：进入其中某个媒体播放时展开，离开时收起。
-    /// 没有这个，拖入文件夹后子项始终折叠着 —— 高亮画在看不见的行上，
-    /// 用户看到的就是「不高亮」。
     @State private var expandedFolders: Set<PlaylistNode.ID> = []
+    @State private var cachedVisibleRows: [VisibleRow] = []
 
     var body: some View {
         RenderCounters.playlistPanel += 1   // 资源自检用
@@ -60,13 +110,39 @@ struct PlaylistPanel: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text("播放列表")
                 .font(.headline)
             Text("\(settings.mediaCount)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
+
+            Menu {
+                ForEach(PlaylistSortOrder.allCases, id: \.rawValue) { order in
+                    Button {
+                        settings.setSortOrder(order)
+                    } label: {
+                        if settings.sortOrder == order {
+                            Label(order.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(order.displayName)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 10))
+                    Text(settings.sortOrder.shortLabel)
+                        .font(.caption)
+                }
+                .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("文件夹内影片排序方式（不影响文件夹顺序）")
+
             // 图文 / 文字两种模式
             Picker("", selection: $settings.imageMode) {
                 Image(systemName: "text.alignleft").tag(false)
@@ -74,7 +150,7 @@ struct PlaylistPanel: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 72)
+            .frame(width: 68)
         }
         .padding(10)
     }
@@ -98,46 +174,55 @@ struct PlaylistPanel: View {
             .frame(maxWidth: .infinity)
         } else {
             List(selection: $selection) {
-                // 规范化**一次**，逐行只做字符串比较（不要进 ForEach 调用规范化）
-                let playingPath = PlaylistPanel.canonicalPath(of: core.currentURL)
+                let playingPath = selectionState.playingPath
                 let missingPaths = settings.missingMediaPaths
-                // 渲染**扁平化后的可见行**，而不是把文件夹的子项塞进一个 DisclosureGroup：
-                // List 只对顶层行做虚拟化，嵌在 DisclosureGroup 里的 2000 个子项会
-                // 全部实例化（实测 200 项主线程延迟 10.7ms → 2000 项 33.3ms、峰值 348ms）。
-                // 扁平化后折叠状态只影响数组内容，可见行数与 List 的懒加载对齐。
-                ForEach(visibleRows, id: \.node.id) { row in
+                ForEach(cachedVisibleRows) { row in
+                    let nodeID = row.node.id
                     PlaylistRow(
                         node: row.node,
                         depth: row.depth,
                         imageMode: settings.imageMode,
-                        selection: $selection,
-                        onToggleFavorite: { settings.toggleFavorite([$0]) },
                         isCurrent: PlaylistRow.isCurrent(row.node, playingPath: playingPath),
                         isMissing: PlaylistRow.isMissing(row.node, missingPaths: missingPaths),
-                        expandedFolders: $expandedFolders,
-                        playingPath: playingPath
+                        isExpanded: row.node.resolvedIsFolder && expandedFolders.contains(nodeID),
+                        onToggleExpand: { toggleExpansion(nodeID) },
+                        onToggleFavorite: { settings.toggleFavorite([$0]) }
                     )
-                    .moveDisabled(row.depth > 0)   // 只允许拖拽调整顶层顺序（与原行为一致）
+                    .equatable()
+                    .moveDisabled(row.depth > 0)
                 }
                 .onMove { indices, newOffset in
-                    settings.move(fromOffsets: indices, toOffset: newOffset)
+                    let mapped = Playlist.mapVisibleMove(
+                        visibleDepths: cachedVisibleRows.map(\.depth),
+                        from: indices,
+                        to: newOffset
+                    )
+                    guard !mapped.from.isEmpty else { return }
+                    settings.move(fromOffsets: mapped.from, toOffset: mapped.to)
                 }
             }
             .listStyle(.sidebar)
-            .onChange(of: core.currentURL) { _, _ in
+            .onAppear {
+                syncExpansionWithPlayback()
+                rebuildVisibleRows()
+            }
+            .onChange(of: settings.playlistRevision) { _, _ in
+                rebuildVisibleRows()
+            }
+            .onChange(of: expandedFolders) { _, _ in
+                rebuildVisibleRows()
+            }
+            .onChange(of: selectionState.playingPath) { _, _ in
                 syncExpansionWithPlayback()
             }
-            .onAppear { syncExpansionWithPlayback() }
             .contextMenu(forSelectionType: PlaylistNode.ID.self) { ids in
-                let starred = ids.first
-                    .flatMap { find($0, in: settings.playlistItems)?.isFavorite } ?? false
-                let firstMissing = ids.first
-                    .flatMap { find($0, in: settings.playlistItems) }
-                    .map { PlaylistRow.isMissing($0, missingPaths: settings.missingMediaPaths) } ?? false
+                let targetNode = ids.first.flatMap { settings.node(for: $0) }
+                let starred = targetNode?.isFavorite ?? false
+                let firstMissing = targetNode.map {
+                    PlaylistRow.isMissing($0, missingPaths: settings.missingMediaPaths)
+                } ?? false
                 Button(starred ? "取消星标" : "加星标") { settings.setFavorite(ids, to: !starred) }
-                if let first = ids.first,
-                   let node = find(first, in: settings.playlistItems),
-                   !node.resolvedIsFolder {
+                if let node = targetNode, !node.resolvedIsFolder {
                     Button("在新窗口打开") {
                         if !MultiInstance.openInNewInstance(node.url) {
                             NSSound.beep()
@@ -146,17 +231,24 @@ struct PlaylistPanel: View {
                     .disabled(firstMissing)
                 }
                 Divider()
-                Button("移除") { settings.remove(ids: ids) }
+                Button("移除") {
+                    if let currentSelection = selection, ids.contains(currentSelection) {
+                        selection = nil
+                    }
+                    // 避开 NSMenu 关闭动画与 NSTableView 批量删除在同一帧冲突导致卡死
+                    DispatchQueue.main.async {
+                        core.removeFromPlaylist(ids: ids)
+                    }
+                }
                 Button("在访达中显示") {
-                    if let first = ids.first, let node = find(first, in: settings.playlistItems) {
+                    if let node = targetNode {
                         NSWorkspace.shared.activateFileViewerSelecting([node.url])
                     }
                 }
                 .disabled(firstMissing)
             } primaryAction: { ids in
-                // 文件夹行现在也可选中（有了 tag），双击它不该触发播放
                 if let first = ids.first,
-                   let node = find(first, in: settings.playlistItems),
+                   let node = settings.node(for: first),
                    !node.resolvedIsFolder {
                     core.play(node: node, in: settings.orderedMedia)
                 }
@@ -164,23 +256,38 @@ struct PlaylistPanel: View {
         }
     }
 
+    private func toggleExpansion(_ id: PlaylistNode.ID) {
+        if expandedFolders.contains(id) {
+            expandedFolders.remove(id)
+        } else {
+            expandedFolders.insert(id)
+        }
+    }
+
+    private func rebuildVisibleRows() {
+        var rows: [VisibleRow] = []
+        rows.reserveCapacity(settings.playlistItems.count * 2)
+        for node in settings.playlistItems {
+            rows.append(VisibleRow(node: node, depth: 0))
+            guard node.resolvedIsFolder,
+                  expandedFolders.contains(node.id),
+                  let children = node.children
+            else { continue }
+            for child in children {
+                rows.append(VisibleRow(node: child, depth: 1))
+            }
+        }
+        cachedVisibleRows = rows
+    }
+
     /// 正在播放的媒体属于哪个文件夹 → 自动展开它。
-    ///
-    /// 没有这条，拖入文件夹后 toggle 默认折叠，**高亮画在看不见的子项上**，
-    /// 表现就是「播放列表不高亮正在播放的文件」。
     private func syncExpansionWithPlayback() {
-        guard let current = core.currentURL else { return }
-        // 规范化一次即可：节点 URL 在创建/载入时已规范化，子项只需字符串比较。
-        // 旧写法对**每个子项**调 `path(of:)`（符号链接解析=系统调用），
-        // 2000 个子项每次换片就是 2000 次系统调用 —— 这是换集时的卡顿来源之一。
-        let target = Playlist.canonical(current).path
+        guard let target = selectionState.playingPath else { return }
 
         func owner(_ nodes: [PlaylistNode]) -> PlaylistNode.ID? {
-            for node in nodes {
-                if node.resolvedIsFolder {
-                    if node.flattenedMedia.contains(where: { $0.url.path == target }) {
-                        return node.id
-                    }
+            for node in nodes where node.resolvedIsFolder {
+                if node.flattenedMedia.contains(where: { $0.url.path == target }) {
+                    return node.id
                 }
             }
             return nil
@@ -190,10 +297,6 @@ struct PlaylistPanel: View {
         withAnimation(.easeInOut(duration: 0.15)) {
             _ = expandedFolders.insert(folderID)
         }
-    }
-
-    private func path(of url: URL) -> String {
-        url.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     private var footer: some View {
@@ -260,25 +363,13 @@ struct PlaylistPanel: View {
     }
 
     private func dropFiles(_ providers: [NSItemProvider]) -> Bool {
-        for provider in providers {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
-                Task { @MainActor in
-                    if isDirectory(url) { settings.addFolder(url) } else { settings.addFiles([url]) }
-                }
-            }
+        DropURLCollector.collect(from: providers) { urls in
+            _ = core.importDropped(urls)
         }
-        return true
     }
 
     private func isDirectory(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-    }
-
-    /// 是否是正在播放的那一项（路径按 symlink 归一化后再比，避免 /tmp 与 /private/tmp 不一致）。
-    /// 当前播放路径的规范化形式（一次系统调用）；nil 表示没有在播。
-    static func canonicalPath(of url: URL?) -> String? {
-        url.map { Playlist.canonical($0).path }
     }
 
     /// 一行可见项：节点 + 缩进层级。
@@ -287,89 +378,41 @@ struct PlaylistPanel: View {
         let depth: Int
         var id: PlaylistNode.ID { node.id }
     }
-
-    /// 按「顶层项 + 已展开文件夹的子项」拉平成 List 可直接虚拟化的行数组。
-    ///
-    /// 子项本身已经是扁平的（拖入文件夹 = 一个 toggle + 递归扫出的媒体列表），
-    /// 所以只需一层展开，不需要递归。
-    private var visibleRows: [VisibleRow] {
-        var rows: [VisibleRow] = []
-        rows.reserveCapacity(settings.playlistItems.count * 2)
-        for node in settings.playlistItems {
-            rows.append(VisibleRow(node: node, depth: 0))
-            guard node.resolvedIsFolder,
-                  expandedFolders.contains(node.id),
-                  let children = node.children
-            else { continue }
-            for child in children {
-                rows.append(VisibleRow(node: child, depth: 1))
-            }
-        }
-        return rows
-    }
-
-    private func find(_ id: UUID, in nodes: [PlaylistNode]) -> PlaylistNode? {
-        for node in nodes {
-            if node.id == id { return node }
-            if let children = node.children, let hit = find(id, in: children) { return hit }
-        }
-        return nil
-    }
 }
 
-struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定成本
-    /// 「这一行是不是正在播放」的**唯一**判定。
-    ///
-    /// 放在类型上而不是只放在 PlaylistPanel，是为了文件夹子项也能各自判断 ——
-    /// 递归时若把父级（文件夹，恒为 false）的结果透传下去，所有子项就永远不高亮。
-    /// 传入的必须是**已规范化**的路径（`Playlist.canonical` 之后的 `.path`）：
-    /// 节点 URL 在创建/载入时已规范化，所以这里退化成纯字符串比较、零系统调用。
-    /// 早先的写法对「正在播放的 URL」和「每个行 URL」各调一次
-    /// `resolvingSymlinksInPath()`——1000 行就是 2000 次文件系统调用，
-    /// 实测 24ms/次重绘，长列表滚动卡顿的主因。
+struct PlaylistRow: View, Equatable {   // internal：--perf-test 要量它的高亮判定成本
+    nonisolated static func == (lhs: PlaylistRow, rhs: PlaylistRow) -> Bool {
+        lhs.node == rhs.node
+            && lhs.depth == rhs.depth
+            && lhs.imageMode == rhs.imageMode
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isMissing == rhs.isMissing
+            && lhs.isExpanded == rhs.isExpanded
+    }
+
     static func isCurrent(_ node: PlaylistNode, playingPath: String?) -> Bool {
         guard let playingPath, !node.resolvedIsFolder else { return false }
         return node.url.path == playingPath
     }
 
-    /// 「这一行的文件是不是不在本机」的判定（与 isCurrent 同构：纯字符串比较）。
-    ///
-    /// 传入的必须也是**已规范化**的路径集合（`missingMediaPaths` 由
-    /// AppSettings 在列表变化时刷新，行渲染恒零文件系统调用）。
     static func isMissing(_ node: PlaylistNode, missingPaths: Set<String>) -> Bool {
         guard !node.resolvedIsFolder else { return false }
         return missingPaths.contains(node.url.path)
     }
 
     let node: PlaylistNode
-    /// 缩进层级（0 = 顶层项，1 = 文件夹子项）
     let depth: Int
     let imageMode: Bool
-    @Binding var selection: PlaylistNode.ID?
-    /// 切换星标；文件夹节点传 nil 表示不提供（避免整目录误标）。
-    var onToggleFavorite: ((PlaylistNode.ID) -> Void)?
-    /// 是否正在播放（高亮用）
     var isCurrent: Bool = false
-    /// 文件不在本机（红色感叹号 + 灰显）
     var isMissing: Bool = false
-    /// 所属面板的「自动展开」集合（文件夹行用它决定自己是否展开）
-    @Binding var expandedFolders: Set<PlaylistNode.ID>
-    /// 当前正在播放的规范化路径（逐行判定高亮用）
-    let playingPath: String?
+    var isExpanded: Bool = false
+    var onToggleExpand: () -> Void = {}
+    var onToggleFavorite: ((PlaylistNode.ID) -> Void)?
 
-    private var isExpanded: Bool { expandedFolders.contains(node.id) }
-
-    /// 文字颜色：正在播放=强调色；缺失=次要灰；普通=主色。
     private var textColor: Color {
         if isCurrent && !node.resolvedIsFolder { return .accentColor }
         if isMissing { return .secondary }
         return .primary
-    }
-
-    /// 展开/收起自己（子项由 PlaylistPanel 的 visibleRows 负责生成）。
-    private func toggleExpansion() {
-        if isExpanded { expandedFolders.remove(node.id) }
-        else { expandedFolders.insert(node.id) }
     }
 
     var body: some View {
@@ -377,10 +420,8 @@ struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定�
             if depth > 0 {
                 Spacer().frame(width: CGFloat(depth) * 14)
             }
-            // 文件夹：自绘展开箭头。不再用 DisclosureGroup ——
-            // 它会把子项全部塞进同一个 List cell，List 的虚拟化失效。
             if node.resolvedIsFolder {
-                Button(action: toggleExpansion) {
+                Button(action: onToggleExpand) {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .frame(width: 14)
@@ -392,7 +433,6 @@ struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定�
             }
             rowLabel
         }
-        // 高亮底色必须加在**行级**视图上：加在内层 HStack 上不生效
         .listRowBackground(
             isCurrent && !node.resolvedIsFolder
                 ? Color.accentColor.opacity(0.14)
@@ -404,7 +444,7 @@ struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定�
     private var rowLabel: some View {
         HStack(spacing: 8) {
             if imageMode {
-                ThumbnailView(url: node.url)
+                ThumbnailView(url: node.url, isMissing: isMissing || node.resolvedIsFolder)
                     .frame(width: 64, height: 36)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
             } else {
@@ -412,7 +452,6 @@ struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定�
                     .foregroundStyle(node.isFolder ? Color.accentColor : .secondary)
                     .frame(width: 16)
             }
-            // 正在播放：前置 ▶ 标记（比只改颜色更醒目，色弱用户也能识别）
             if isCurrent && !node.resolvedIsFolder {
                 Image(systemName: "play.fill")
                     .font(.system(size: 8))
@@ -429,7 +468,6 @@ struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定�
 
             Spacer(minLength: 4)
 
-            // 缺失标记：文件不在本机 —— 红色感叹号（Kevin 指定样式）
             if isMissing {
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.system(size: 11, weight: .semibold))
@@ -437,7 +475,6 @@ struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定�
                     .help("文件不在本机（可能已被移动或删除）")
             }
 
-            // 星标：点击直接切换，不影响选中与播放
             if let onToggleFavorite {
                 Button {
                     onToggleFavorite(node.id)
@@ -456,6 +493,7 @@ struct PlaylistRow: View {   // internal：--perf-test 要量它的高亮判定�
 /// 缩略图（异步生成 + 内存缓存），用于图文播放列表模式。
 struct ThumbnailView: View {
     let url: URL
+    var isMissing: Bool = false
     @State private var image: NSImage?
 
     var body: some View {
@@ -470,7 +508,8 @@ struct ThumbnailView: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .task(id: url) {
+        .task(id: isMissing ? nil : url) {
+            guard !isMissing else { return }
             image = await ThumbnailCache.shared.thumbnail(for: url)
         }
     }

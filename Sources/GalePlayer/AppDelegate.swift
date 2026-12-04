@@ -32,10 +32,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { note in
             guard let window = note.object as? NSWindow else { return }
-            GlobalInputController.shared.attach(to: window)
+            MainActor.assumeIsolated {
+                GlobalInputController.shared.attach(to: window)
+            }
         }
         for window in NSApp.windows where window.isVisible {
             GlobalInputController.shared.attach(to: window)
+        }
+
+        // 多开实例切回前台时：按签名感知磁盘变更并刷新播放列表（含星标）与关键帧
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in
+                AppDelegate.settings?.reloadIfChangedOnDisk()
+                AppDelegate.core?.reloadChaptersIfNeeded()
+            }
         }
     }
 

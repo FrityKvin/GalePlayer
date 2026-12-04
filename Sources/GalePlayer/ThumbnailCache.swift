@@ -8,14 +8,26 @@ final class ThumbnailCache {
     static let shared = ThumbnailCache()
 
     private var cache: [URL: NSImage] = [:]
+    private var failedURLs: Set<URL> = []
     /// 缓存条目上限：图文模式的播放列表可能有几百项，
     /// 缩略图（160x90 TIFF 解码后约 100-200KB）无限增长会白吃掉几十 MB。
     private let cacheLimit = 120
-    /// 简单的先进先出淘汰（够用：用户通常从头尾浏览）
     private var insertionOrder: [URL] = []
+
+    /// 限制并发缩略图生成数，避免快速滚动 1000+ 项列表时爆发大量 XPC 请求。
+    private var activeCount = 0
+    private let maxConcurrent = 4
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     func thumbnail(for url: URL) async -> NSImage? {
         if let cached = cache[url] { return cached }
+        if failedURLs.contains(url) { return nil }
+
+        await acquireSlot()
+        defer { releaseSlot() }
+
+        if let cached = cache[url] { return cached }
+        if failedURLs.contains(url) { return nil }
 
         let data: Data? = await Task.detached(priority: .utility) {
             let request = QLThumbnailGenerator.Request(
@@ -29,9 +41,32 @@ final class ThumbnailCache {
             return representation.nsImage.tiffRepresentation
         }.value
 
-        guard let data, let image = NSImage(data: data) else { return nil }
+        guard let data, let image = NSImage(data: data) else {
+            if failedURLs.count > 2000 { failedURLs.removeAll() }
+            failedURLs.insert(url)
+            return nil
+        }
         store(url, image: image)
         return image
+    }
+
+    private func acquireSlot() async {
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+        activeCount += 1
+    }
+
+    private func releaseSlot() {
+        activeCount = max(0, activeCount - 1)
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        }
     }
 
     private func store(_ url: URL, image: NSImage) {
@@ -45,11 +80,6 @@ final class ThumbnailCache {
 }
 
 /// 应用数据目录（关键帧 / 播放列表 / 设置）。
-///
-/// `active` 由 `GaleApp.init` 在启动时**一次性**写入（见 DataPaths）：
-/// 普通启动 = Application Support 真实目录；自检 = 进程唯一的一次性临时目录。
-/// 其他地方一律读 `AppPaths.active.directory`，不再自己去拼真实路径 ——
-/// 这样「自检污染真实数据」这一类事故在结构上不可能再发生。
 enum AppPaths {
     /// 当前进程的数据目录解析结果。由 GaleApp.init 写入；未初始化时按普通启动解析。
     nonisolated(unsafe) static var active: DataPaths.Resolved = DataPaths.resolve(

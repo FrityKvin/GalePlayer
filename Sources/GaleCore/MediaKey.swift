@@ -8,10 +8,11 @@ import Foundation
 /// 视频被替换或重新压制后摘要变化，关键帧不会错误地套用到新文件上。
 public enum MediaKey {
     public static func make(for url: URL, fileManager: FileManager = .default) -> String {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
         var hasher = SHA256()
-        hasher.update(data: Data(url.standardizedFileURL.path.utf8))
+        hasher.update(data: Data(resolved.path.utf8))
 
-        if let attrs = try? fileManager.attributesOfItem(atPath: url.path) {
+        if let attrs = try? fileManager.attributesOfItem(atPath: resolved.path) {
             if let size = attrs[.size] as? NSNumber {
                 hasher.update(data: Data(String(size.int64Value).utf8))
             }

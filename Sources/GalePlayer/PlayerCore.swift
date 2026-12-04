@@ -11,84 +11,186 @@ enum SidebarTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// 播放核心：持有 mpv 实例、当前关键帧集合、播放队列。
-@MainActor
-final class PlayerCore: ObservableObject {
-    // 播放状态
-    @Published private(set) var isPlaying = false
-    /// 播放进度（**故意不是 @Published**）。
-    ///
-    /// 原因：`timePos` 每秒变几十次，而 `@EnvironmentObject` 的语义是
-    /// 「对象上任何 @Published 变化都让整个视图重算」。早前把它放在 PlayerCore 上，
-    /// 导致播放时 ContentView 每秒重算 24-36 次（整棵视图树，含播放列表），
-    /// 实测这一项就吃掉约 9 个百分点的单核 CPU（13.6% → 4.6%）。
-    ///
-    /// 现在进度走 `clock`，只有真正显示进度的 ControlBar 会重算。
-    var timePos: Double = 0
-    @Published private(set) var duration: Double = 0
-    @Published private(set) var mediaTitle: String = ""
-    @Published private(set) var currentURL: URL?
-    @Published private(set) var isLoading = false
-    @Published private(set) var isFullScreen = false
+/// 单一在途 + 领边/尾边节流音量写入器。
+///
+/// 解决主线程或后台队列积压阻塞的根因：
+/// - 在任何时刻最多只有 1 次写入派发给 mpv；
+/// - 期间连续到达的滑条/滚轮值直接覆写 `latestValue`（不排队）；
+/// - 16ms 窗口内的末值由 trailing timer 保证送达；
+/// - 使用 `mpv_set_property_async` 非阻塞写入，零卡顿。
+private final class VolumeWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.kevin.galeplayer.volume", qos: .userInteractive)
+    private let interval: TimeInterval = 1.0 / 60.0
 
-    // 音量
-    //
-    // 实测（2026-11-20）：`mpv_set_property("volume")` 是**同步阻塞**调用，
-    // 单次 10.4ms（p95 16ms）。SwiftUI Slider 拖动时每帧都回调 didSet，
-    // 一次完整拖动（101 步）在主线程累计卡 1263ms → 表现为「拖滑条不跟手」。
-    //
-    // 修法：didSet 只把值交给节流器（≤60Hz）+ 写入派到后台队列。
-    // 主线程不再直接碰 mpv，拖动因此跟手；松手时 flush 保证最终值一定送达。
-    @Published var volume: Double = 60 {
-        didSet {
-            if !isSyncingFromCore { scheduleVolumeWrite(volume) }
+    private weak var client: MPVClient?
+    private var latestValue: Double?
+    private var inFlight = false
+    private var lastDispatchTime: TimeInterval = 0
+    private var trailingItem: DispatchWorkItem?
+    private var count = 0
+
+    var writeCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return count
+    }
+
+    func resetCount() {
+        lock.lock()
+        count = 0
+        lock.unlock()
+    }
+
+    func setClient(_ client: MPVClient?) {
+        lock.lock()
+        self.client = client
+        lock.unlock()
+    }
+
+    func push(_ value: Double) {
+        lock.lock()
+        latestValue = value
+        let now = ProcessInfo.processInfo.systemUptime
+        if !inFlight && (now - lastDispatchTime >= interval) {
+            trailingItem?.cancel()
+            trailingItem = nil
+            dispatchLocked(now: now)
+        } else {
+            scheduleTrailingLocked(delay: max(0.002, interval - (now - lastDispatchTime)))
+            lock.unlock()
         }
     }
 
-    /// 音量写入节流器（interval = 1/60 秒；最后值由 flush 保证送达）。
-    private lazy var volumeThrottler = Throttler<Double>(interval: 1.0 / 60.0) { [weak self] value in
-        self?.writeVolumeInBackground(value)
+    func flush() {
+        lock.lock()
+        trailingItem?.cancel()
+        trailingItem = nil
+        if !inFlight && latestValue != nil {
+            dispatchLocked(now: ProcessInfo.processInfo.systemUptime)
+        } else {
+            lock.unlock()
+        }
     }
 
-    /// 音量写入的后台串行队列：mpv 的同步调用移出主线程。
-    private let volumeQueue = DispatchQueue(label: "com.kevin.galeplayer.volume", qos: .userInteractive)
+    private func scheduleTrailingLocked(delay: TimeInterval) {
+        guard trailingItem == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            self?.fireTrailing()
+        }
+        trailingItem = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func fireTrailing() {
+        lock.lock()
+        trailingItem = nil
+        if !inFlight && latestValue != nil {
+            dispatchLocked(now: ProcessInfo.processInfo.systemUptime)
+        } else {
+            lock.unlock()
+        }
+    }
+
+    private func dispatchLocked(now: TimeInterval) {
+        guard let value = latestValue, let client else {
+            lock.unlock()
+            return
+        }
+        latestValue = nil
+        inFlight = true
+        lastDispatchTime = now
+        count += 1
+        lock.unlock()
+
+        queue.async { [weak self] in
+            client.setVolumeAsync(value)
+            self?.finishInFlight()
+        }
+    }
+
+    private func finishInFlight() {
+        lock.lock()
+        inFlight = false
+        if latestValue != nil && trailingItem == nil {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastDispatchTime >= interval {
+                dispatchLocked(now: now)
+                return
+            }
+            scheduleTrailingLocked(delay: max(0.002, interval - (now - lastDispatchTime)))
+        }
+        lock.unlock()
+    }
+}
+
+/// 播放核心：持有 mpv 实例、当前关键帧集合、播放队列。
+@MainActor
+final class PlayerCore: ObservableObject {
+    // 拆分出的轻量状态（防止高频变化导致主窗口/长列表整树重算）
+    let audio = AudioState()
+    let overlay = OverlayState()
+    let selectionState = PlaybackSelectionState()
+
+    // 播放状态
+    @Published private(set) var isPlaying = false
+    /// 播放进度（**故意不是 @Published**）。
+    var timePos: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var mediaTitle: String = ""
+    @Published private(set) var currentURL: URL? {
+        didSet {
+            selectionState.playingPath = currentURL.map { Playlist.canonical($0).path }
+        }
+    }
+    @Published private(set) var isLoading = false
+    @Published private(set) var isFullScreen = false
+
+    // 音量（转发至 AudioState，由 VolumeWriter 非阻塞异步节流写入 mpv）
+    var volume: Double {
+        get { audio.volume }
+        set {
+            let clamped = min(max(0, newValue), 200)
+            guard audio.volume != clamped else { return }
+            audio.volume = clamped
+            if !isSyncingFromCore { scheduleVolumeWrite(clamped) }
+        }
+    }
+
+    private let volumeWriter = VolumeWriter()
 
     private func scheduleVolumeWrite(_ value: Double) {
-        volumeThrottler.push(value)
+        audio.volumeEchoSuppressionUntil = ProcessInfo.processInfo.systemUptime + 0.18
+        volumeWriter.push(value)
     }
 
     /// 松手/拖动结束时调用，保证最终音量一定写入 mpv。
     func flushVolume() {
-        volumeThrottler.flush()
-    }
-
-    private func writeVolumeInBackground(_ value: Double) {
-        volumeWriteCount += 1   // 自检用：验证节流是否真的减少了写入次数
-        let client = self.client
-        volumeQueue.async {
-            client?.setVolume(value)
-        }
+        audio.volumeEchoSuppressionUntil = ProcessInfo.processInfo.systemUptime + 0.18
+        volumeWriter.flush()
     }
 
     /// 供自检：实际派发的 mpv 写入次数（节流效果的直接证据）。
-    private(set) var volumeWriteCount = 0
+    var volumeWriteCount: Int { volumeWriter.writeCount }
 
-    func resetVolumeWriteCount() { volumeWriteCount = 0 }
+    func resetVolumeWriteCount() { volumeWriter.resetCount() }
 
-    /// 直接写 mpv 音量，**绕过** @Published / didSet / 节流链路。
-    ///
-    /// 只给自检用来量化「纯 mpv 写入耗时」与「节流后 UI 路径」的差异；
-    /// 正常 UI 一律改 `volume` 属性。
+    /// 直接写 mpv 音量，**绕过**节流链路（仅供自检对比基准）。
     func setVolumeDirect(_ value: Double) {
         client?.setVolume(value)
     }
 
-    /// 供自检：从 mpv 读回**实际生效**的音量（验证节流末值是否真的送达）。
+    /// 供自检：从 mpv 读回**实际生效**的音量。
     var appliedVolume: Double? {
         client?.getDouble("volume")
     }
-    @Published var isMuted = false {
-        didSet { if !isSyncingFromCore { client?.setMuted(isMuted) } }
+
+    var isMuted: Bool {
+        get { audio.isMuted }
+        set {
+            guard audio.isMuted != newValue else { return }
+            audio.isMuted = newValue
+            if !isSyncingFromCore { client?.setMuted(newValue) }
+        }
     }
 
     // 关键帧（Chapter 体系）
@@ -109,18 +211,25 @@ final class PlayerCore: ObservableObject {
     /// 画面是否镜像（水平翻转）。
     @Published private(set) var isMirrored = false
 
-    /// 音量/进度被滚轮或中键改变时的短暂提示（例如「音量 65%」）。
-    @Published var toast: String?
+    /// 音量/进度被滚轮或中键改变时的短暂提示（转发至 OverlayState）。
+    var toast: String? {
+        get { overlay.toast }
+        set { overlay.toast = newValue }
+    }
 
     /// 窗口级输入监听器（滚轮 / 中键，对整个窗口生效）
     private var globalInputObservers: [NSObjectProtocol] = []
 
     /// 播放进度记忆
     private let historyURL: URL
+    private let historyIOQueue = DispatchQueue(label: "com.kevin.galeplayer.history.io", qos: .utility)
     private var history = PlaybackHistory()
     private var historyTimer: DispatchSourceTimer?
 
-    @Published var statusMessage: String?
+    var statusMessage: String? {
+        get { overlay.statusMessage }
+        set { overlay.statusMessage = newValue }
+    }
 
     private var client: MPVClient?
     private var videoView: MPVGLView?
@@ -186,13 +295,15 @@ final class PlayerCore: ObservableObject {
             Task { @MainActor in self?.handleEvent(event) }
         }
         client = created
-        created.setVolume(volume)
+        volumeWriter.setClient(created)
+        created.setVolumeAsync(volume)
         created.setMuted(isMuted)
         return created
     }
 
     func detach() {
         stopHistoryTimer()
+        volumeWriter.setClient(nil)
         (videoView as? MPVGLView)?.detach()
         client?.destroy()
         client = nil
@@ -242,6 +353,9 @@ final class PlayerCore: ObservableObject {
         case "pause":
             if let v = value.boolValue { isPlaying = !v }
         case "volume":
+            if audio.isEditingVolume || ProcessInfo.processInfo.systemUptime < audio.volumeEchoSuppressionUntil {
+                return
+            }
             syncFromCore { if let v = value.doubleValue { volume = v } }
         case "mute":
             syncFromCore { if let v = value.boolValue { isMuted = v } }
@@ -471,15 +585,31 @@ final class PlayerCore: ObservableObject {
             forName: .galeVolumeWheel, object: nil, queue: .main
         ) { [weak self] note in
             guard let delta = note.userInfo?["delta"] as? CGFloat else { return }
-            self?.adjustVolume(by: delta)
+            let isMiddleDrag = (note.userInfo?["isMiddleDrag"] as? Bool) ?? false
+            Task { @MainActor [weak self] in
+                if isMiddleDrag {
+                    self?.adjustVolume(byMiddleDrag: delta)
+                } else {
+                    self?.adjustVolume(byWheel: Double(delta))
+                }
+            }
+        }
+        let volumeEnd = NotificationCenter.default.addObserver(
+            forName: .galeVolumeWheelEnd, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.flushVolume()
+            }
         }
         let seek = NotificationCenter.default.addObserver(
             forName: .galeSeekWheel, object: nil, queue: .main
         ) { [weak self] note in
             guard let delta = note.userInfo?["delta"] as? CGFloat else { return }
-            self?.seek(byWheel: delta)
+            Task { @MainActor [weak self] in
+                self?.seek(byWheel: Double(delta))
+            }
         }
-        globalInputObservers = [volume, seek]
+        globalInputObservers = [volume, volumeEnd, seek]
     }
 
     func uninstallGlobalInput() {
@@ -667,6 +797,49 @@ final class PlayerCore: ObservableObject {
             ?? ChapterBook(mediaKey: key, title: url.lastPathComponent)
     }
 
+    func reloadChaptersIfNeeded() {
+        if chapterStore.reloadIfChangedOnDisk(), let url = currentURL {
+            loadChapterBook(for: url)
+        }
+    }
+
+    func removeFromPlaylist(ids: Set<UUID>) {
+        let info = settings.descendantsInfo(for: ids)
+        queue.remove(info.ids)
+        settings.remove(ids: ids)
+    }
+
+    func toggleCurrentFavorite() {
+        guard let path = selectionState.playingPath,
+              let node = settings.node(forPath: path) else {
+            statusMessage = "当前影片不在播放列表中"
+            return
+        }
+        settings.toggleFavorite([node.id])
+        let starred = settings.isFavorite(forPath: path)
+        showToast(starred ? "已加星标" : "已取消星标")
+    }
+
+    func cleanMissingFiles() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await self.settings.cleanMissingFiles()
+            if !result.removedIDs.isEmpty {
+                self.queue.remove(result.removedIDs)
+                if let current = self.currentURL, !FileManager.default.fileExists(atPath: current.path) {
+                    self.stop()
+                }
+            }
+            if result.removedMediaCount == 0 {
+                self.showToast("没有失效影片")
+            } else if result.removedFolderCount > 0 {
+                self.showToast("已清理 \(result.removedMediaCount) 个失效影片（并移除 \(result.removedFolderCount) 个空文件夹）")
+            } else {
+                self.showToast("已清理 \(result.removedMediaCount) 个失效影片")
+            }
+        }
+    }
+
     var chapterTimes: [Int] { chapterBook?.times ?? [] }
 
     func addChapter() {
@@ -776,6 +949,9 @@ final class PlayerCore: ObservableObject {
     }
 
     func exportPlaylist() {
+        settings.reloadIfChangedOnDisk()
+        _ = chapterStore.reloadIfChangedOnDisk()
+
         let items = settings.playlistItems
         guard !items.isEmpty else {
             statusMessage = "播放列表是空的"
@@ -783,36 +959,41 @@ final class PlayerCore: ObservableObject {
         }
 
         let books = chapterStore.allBooks()
-        // 先按默认格式生成一次（含计数），面板上的统计与最终写入共用这一份结果，
-        // 避免 statistics + export 各跑一遍 MediaKey（2000 项实测多花 ~100ms）。
-        let preview = PlaylistExporter.exportWithCounts(items: items, books: books, format: .json)
-        let stats = preview.counts
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let preview = await Task.detached(priority: .userInitiated) {
+                PlaylistExporter.exportWithCounts(items: items, books: books, format: .json)
+            }.value
+            let stats = preview.counts
 
-        let panel = NSSavePanel()
-        panel.title = "导出播放列表"
-        // 默认 Gale 原生格式（.json）：可由「导入播放列表」原样读回，
-        // 文件夹层级、星标、关键帧位置都会带上。
-        panel.nameFieldStringValue = "Gale 播放列表.json"
-        panel.allowedContentTypes = [.json]
-        panel.message = "共 \(stats.media) 项媒体，其中 \(stats.withChapters) 项带关键帧（"
-            + "\(stats.chapters) 个位置）；层级、星标与关键帧都会写进文件，之后可再导入。"
+            let panel = NSSavePanel()
+            panel.title = "导出播放列表"
+            panel.nameFieldStringValue = "Gale 播放列表.json"
+            panel.allowedContentTypes = [.json]
+            panel.message = "共 \(stats.media) 项媒体，其中 \(stats.withChapters) 项带关键帧（"
+                + "\(stats.chapters) 个位置）；层级、星标与关键帧都会写进文件，之后可再导入。"
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+            guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let format = PlaylistExportFormat.inferred(from: url)
-        // 默认格式（.json）直接复用刚生成的结果；用户改成 .m3u8 才重新生成
-        let data = format == .json
-            ? preview.data
-            : PlaylistExporter.exportWithCounts(items: items, books: books, format: format).data
-        guard !data.isEmpty else {
-            statusMessage = "导出失败：生成内容为空"
-            return
-        }
-        do {
-            try data.write(to: url, options: .atomic)
-            statusMessage = "已导出 \(stats.media) 项 / \(stats.chapters) 个关键帧 → \(url.lastPathComponent)"
-        } catch {
-            statusMessage = "导出失败：\(error.localizedDescription)"
+            let format = PlaylistExportFormat.inferred(from: url)
+            let data: Data
+            if format == .json {
+                data = preview.data
+            } else {
+                data = await Task.detached(priority: .userInitiated) {
+                    PlaylistExporter.exportWithCounts(items: items, books: books, format: format).data
+                }.value
+            }
+            guard !data.isEmpty else {
+                self.statusMessage = "导出失败：生成内容为空"
+                return
+            }
+            do {
+                try data.write(to: url, options: .atomic)
+                self.statusMessage = "已导出 \(stats.media) 项 / \(stats.chapters) 个关键帧 → \(url.lastPathComponent)"
+            } catch {
+                self.statusMessage = "导出失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -836,15 +1017,17 @@ final class PlayerCore: ObservableObject {
     }
 
 
-    /// 把当前进度写进历史（定时 + 退出前都会调）。
+    /// 把当前进度写进历史（后台合并落盘，不阻塞主线程）。
     func saveProgress() {
         guard let url = currentURL, duration > 0, timePos > 0 else { return }
-        // 暂停/停止时位置不变，重复写同一个值只是白白产生磁盘 I/O。
-        // 注意用 `== nil ||`：**首次**（lastSavedPosition 为 nil）必须写，
-        // 写成 `guard let last = ..., ... else { return }` 会让第一次直接返回。
         if let last = lastSavedPosition, abs(last.position - timePos) < 1 { return }
         history.record(url: url, position: timePos, duration: duration)
-        history.save(to: historyURL)
+        let entry = history[url]
+        let expirationDays = history.expirationDays
+        let historyURL = self.historyURL
+        historyIOQueue.async {
+            PlaybackHistory.saveMerging(url: url, entry: entry, to: historyURL, expirationDays: expirationDays)
+        }
         lastSavedPosition = (url, timePos)
     }
 
@@ -862,12 +1045,16 @@ final class PlayerCore: ObservableObject {
         showToast("已恢复上次进度 \(format(position))")
     }
 
-    /// 进度记忆的落盘入口（退出前调用）：**无条件**写一次，
-    /// 因为退出是最后的时机，这里不能因为「值没变」而丢掉本该保存的进度。
+    /// 进度记忆的落盘入口（退出前调用）：**无条件**同步写一次。
     func flushProgress() {
         guard let url = currentURL, duration > 0, timePos > 0 else { return }
         history.record(url: url, position: timePos, duration: duration)
-        history.save(to: historyURL)
+        let entry = history[url]
+        let expirationDays = history.expirationDays
+        let historyURL = self.historyURL
+        historyIOQueue.sync {
+            PlaybackHistory.saveMerging(url: url, entry: entry, to: historyURL, expirationDays: expirationDays)
+        }
         lastSavedPosition = (url, timePos)
     }
 
@@ -879,22 +1066,26 @@ final class PlayerCore: ObservableObject {
 
     /// 供自检：丢弃内存副本、重新从磁盘读入（验证「真的落盘了」而不是内存残留）。
     func reseedHistoryFromDisk() {
+        historyIOQueue.sync {}
         history = PlaybackHistory.load(from: historyURL)
     }
     func forgetProgress(for url: URL) {
         history.remove(url: url)
-        history.save(to: historyURL)
+        let expirationDays = history.expirationDays
+        let historyURL = self.historyURL
+        historyIOQueue.async {
+            PlaybackHistory.saveMerging(url: url, entry: nil, to: historyURL, expirationDays: expirationDays)
+        }
     }
 
     // MARK: - 滚轮 / 中键
 
-    /// 垂直滚轮（默认）：调音量。
+    /// 垂直滚轮（默认）：调音量（不每次 sync flush，由 16ms trailing timer 送达末值）。
     func adjustVolume(byWheel delta: Double) {
         let step = delta > 0 ? 5.0 : -5.0
         let target = min(max(volume + step, 0), 200)
         volume = target
         if isMuted && target > 0 { isMuted = false }
-        flushVolume()   // 滚轮每次都是完整操作，立即落 mpv
         showToast("音量 \(Int(target))%")
     }
 
@@ -907,13 +1098,13 @@ final class PlayerCore: ObservableObject {
         showToast(target >= duration - 0.5 ? "已到片尾" : format(target))
     }
 
-    /// 中键拖动：按纵向位移调音量（与滚轮同方向语义）。
+    /// 中键拖动：按纵向位移调音量（与滚轮同方向语义；松开中键时统一 flush）。
     func adjustVolume(byMiddleDrag deltaY: CGFloat) {
         guard deltaY != 0 else { return }
         let percentPerPoint: CGFloat = 0.5
         let target = min(max(volume + Double(deltaY * percentPerPoint), 0), 200)
         volume = target
-        flushVolume()   // 中键拖动也是逐点累积，末值必须落 mpv
+        if isMuted && target > 0 { isMuted = false }
         showToast("音量 \(Int(target))%")
     }
 
@@ -931,10 +1122,7 @@ final class PlayerCore: ObservableObject {
 
     private var toastToken = 0
 
-    /// 按**路径**写回一组关键帧（导入与自检共用）。
-    ///
-    /// 内部关键帧以 `MediaKey`（路径+大小+修改时间摘要）索引，而导入文件里保存的是路径，
-    /// 所以要在这里换算。文件不在本机时无法算 MediaKey，返回 false。
+    /// 按**路径**写回一组关键帧（导入与自检共用；与磁盘已有关键帧取并集，不覆盖）。
     @discardableResult
     func restoreChapterBook(path: String, times: [Int]) -> Bool {
         guard FileManager.default.fileExists(atPath: path) else { return false }
@@ -946,15 +1134,11 @@ final class PlayerCore: ObservableObject {
         for time in times.sorted() {
             book.add(at: Double(time))
         }
-        chapterStore.update(book)
+        chapterStore.merge(book)
         return true
     }
 
     /// 导入播放列表（还原文件夹层级、星标与每个视频的关键帧）。
-    ///
-    /// 语义：**追加**到当前列表，不清空已有内容（避免误操作丢列表）；
-    /// 重复导入同一个文件会产生重复项，这是有意为之的保守行为。
-    /// 关键帧只对**本机确实存在**的文件还原（内部按 MediaKey 索引，需要文件的大小/时间）。
     func importPlaylist() {
         let panel = NSOpenPanel()
         panel.title = "导入播放列表"
@@ -973,14 +1157,30 @@ final class PlayerCore: ObservableObject {
 
         settings.addNodes(result.items)
 
-        // 关键帧：路径 → MediaKey → ChapterStore（文件不在本机就跳过）
-        var restored = 0, missing = 0
+        // 关键帧：路径 → MediaKey → ChapterStore 一次批量并集合并（文件不在本机就跳过）
+        var booksToMerge: [ChapterBook] = []
+        var missing = 0
         for (path, times) in result.chaptersByPath {
-            if restoreChapterBook(path: path, times: times) {
-                restored += 1
-            } else {
+            guard FileManager.default.fileExists(atPath: path) else {
                 missing += 1
+                continue
             }
+            let mediaURL = URL(fileURLWithPath: path)
+            let key = MediaKey.make(for: mediaURL)
+            var book = ChapterBook(mediaKey: key, title: mediaURL.lastPathComponent)
+            for time in times.sorted() {
+                book.add(at: Double(time))
+            }
+            if !book.isEmpty {
+                booksToMerge.append(book)
+            }
+        }
+        let restored = booksToMerge.count
+        if !booksToMerge.isEmpty {
+            chapterStore.mergeBatch(booksToMerge)
+        }
+        if let current = currentURL {
+            loadChapterBook(for: current)
         }
 
         var message = "已导入 \(result.mediaCount) 项媒体"

@@ -288,10 +288,22 @@ final class MPVClient: @unchecked Sendable {
         mpv_set_property(handle, name, MPV_FORMAT_DOUBLE, &v)
     }
 
+    func setDoubleAsync(_ name: String, _ value: Double) {
+        guard let handle else { return }
+        var v = value
+        mpv_set_property_async(handle, 0, name, MPV_FORMAT_DOUBLE, &v)
+    }
+
     func setFlag(_ name: String, _ value: Bool) {
         guard let handle else { return }
         var v: Int32 = value ? 1 : 0
         mpv_set_property(handle, name, MPV_FORMAT_FLAG, &v)
+    }
+
+    func setFlagAsync(_ name: String, _ value: Bool) {
+        guard let handle else { return }
+        var v: Int32 = value ? 1 : 0
+        mpv_set_property_async(handle, 0, name, MPV_FORMAT_FLAG, &v)
     }
 
     func setString(_ name: String, _ value: String) {
@@ -357,8 +369,12 @@ final class MPVClient: @unchecked Sendable {
         setDouble("volume", min(max(0, value), 200))
     }
 
+    func setVolumeAsync(_ value: Double) {
+        setDoubleAsync("volume", min(max(0, value), 200))
+    }
+
     func setMuted(_ muted: Bool) {
-        setFlag("mute", muted)
+        setFlagAsync("mute", muted)
     }
 
     func setSpeed(_ value: Double) {

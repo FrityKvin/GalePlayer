@@ -76,14 +76,14 @@ final class PlaylistTests: XCTestCase {
         XCTAssertTrue(node.children!.allSatisfy { !$0.isFolder }, "子项不得再出现文件夹节点（单层 toggle）")
         XCTAssertFalse(node.children!.contains { $0.name == "note.txt" }, "非媒体文件被过滤")
 
-        // 相对路径自然序：e0 在前，S1/e1..e10 随后，S2/S2-3/e5 最后
+        // 显示名自然序：e0 在前，e1、e2、e5、e10 依次排列（UI 扁平展示不含目录前缀，按显示名排序）
         // （temporaryDirectory 是 /tmp → /private/tmp 符号链接，先归一化再裁前缀）
         let normalizedRoot = root.resolvingSymlinksInPath().path + "/"
         let paths = node.flattenedMedia.map {
             $0.url.resolvingSymlinksInPath().path.replacingOccurrences(of: normalizedRoot, with: "")
         }
-        XCTAssertEqual(paths, ["e0.avi", "S1/e1.mkv", "S1/e2.mkv", "S1/e10.mkv", "S2/S2-3/e5.mkv"],
-                       "按相对路径自然序：第2集在第10集前")
+        XCTAssertEqual(paths, ["e0.avi", "S1/e1.mkv", "S1/e2.mkv", "S2/S2-3/e5.mkv", "S1/e10.mkv"],
+                       "按显示文件名自然序：第5集在第10集前")
     }
 
     func testEmptyFolderImportYieldsChildlessToggle() throws {

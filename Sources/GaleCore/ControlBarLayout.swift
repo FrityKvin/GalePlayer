@@ -51,4 +51,9 @@ public enum ControlBarLayout {
 
     /// 防误操作下限：进度条与按钮行之间至少要留这么多，否则拖动进度条会误触按钮。
     public static let minimumSafeGap: CGFloat = 12
+
+    /// 音量滑条宽度（全宽 / 中宽 / 紧凑三档）。
+    public static let volumeWidthFull: CGFloat = 140
+    public static let volumeWidthMedium: CGFloat = 116
+    public static let volumeWidthCompact: CGFloat = 84
 }

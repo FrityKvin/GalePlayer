@@ -62,7 +62,7 @@ struct ContentView: View {
                 .frame(minWidth: isFullScreen ? 0 : 380)
 
                 if sidebarVisible && !isFullScreen {
-                    SidebarPanel(tab: $sidebarTab, visible: $sidebarVisible)
+                    SidebarPanel(core: core, tab: $sidebarTab, visible: $sidebarVisible)
                         .frame(minWidth: 240, idealWidth: 320, maxWidth: 460)
                 }
             }
@@ -70,9 +70,10 @@ struct ContentView: View {
             // 全屏下鼠标移动唤起底部浮层（showOverlay 内部只在全屏生效）
             .onContinuousHover { _ in showOverlay() }
             .onMoveCommand { _ in showOverlay() }
-            .statusMessageOverlay(core: core)
+            .overlay(alignment: .bottom) {
+                StatusMessageOverlayView()
+            }
             // 拖放对**整个窗口**生效：拖到视频区、控制栏、播放列表都一样。
-            // 文件夹一律扫描整个文件夹（不再出现「拖到播放窗口只播单个文件」）。
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleWindowDrop(providers)
             }
@@ -85,18 +86,8 @@ struct ContentView: View {
                 }
             }
 
-            // 滚轮/中键操作后的短暂提示（例如「音量 65%」「已恢复上次进度 12:34」）
-            if let toast = core.toast {
-                Text(toast)
-                    .font(.system(.callout, design: .rounded))
-                    .monospacedDigit()
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(.bottom, 96)
-                    .transition(.opacity)
-                    .allowsHitTesting(false)
-            }
+            // 滚轮/中键操作后的短暂提示（独立视图观察 OverlayState，不触发主窗口重算）
+            ToastOverlayView()
 
             if isFullScreen {
                 fullScreenOverlay
@@ -124,7 +115,7 @@ struct ContentView: View {
 
                         Divider()
 
-                        PlaylistPanel()
+                        PlaylistPanel(core: core)
                     }
                     .frame(width: 320)
                     .background(.ultraThinMaterial)
@@ -134,7 +125,6 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: isFullScreen)
-        .animation(.easeInOut(duration: 0.2), value: core.toast)
         .onReceive(core.$isFullScreen) { value in
             isFullScreen = value
             if !value {
@@ -196,7 +186,7 @@ struct ContentView: View {
                 .background(.ultraThinMaterial)
                 .padding(.horizontal, 18)
                 .padding(.bottom, 14)
-                .frame(maxWidth: 720)
+                .frame(maxWidth: 860)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -206,35 +196,15 @@ struct ContentView: View {
 
     // MARK: - 播放列表悬浮
 
-    /// 右缘箭头点击：普通窗口切换右侧面板，全屏切换浮层。
-    /// 窗口级拖放：把拖入的文件/文件夹交给 `importDropped` 统一处理。
-    ///
-    /// 语义（全局一致，不再因落点而不同）：
-    ///   - 文件夹 → **扫描整个文件夹**并加入播放列表；
-    ///   - 文件   → 加入播放列表；
-    ///   - 若此前没有在播放，自动从第一个开始播。
+    /// 窗口级拖放：按拖入顺序批量收集后交给 `importDropped` 统一处理。
     private func handleWindowDrop(_ providers: [NSItemProvider]) -> Bool {
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var urls: [URL] = []
-
-        for provider in providers where provider.hasItemConformingToTypeIdentifier("public.file-url") {
-            group.enter()
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                defer { group.leave() }
-                guard let url else { return }
-                lock.lock(); urls.append(url); lock.unlock()
-            }
-        }
-
-        // 等所有 provider 回调完再统一处理，避免多次落盘
-        group.notify(queue: .main) {
+        let accepted = DropURLCollector.collect(from: providers) { urls in
             isDropTargeted = false
-            guard !urls.isEmpty else { return }
             let count = core.importDropped(urls)
             core.showToast(dropMessage(fileCount: count, urls: urls))
         }
-        return true
+        if !accepted { isDropTargeted = false }
+        return accepted
     }
 
     private func dropMessage(fileCount: Int, urls: [URL]) -> String {
@@ -276,13 +246,35 @@ struct ContentView: View {
     }
 }
 
-// MARK: - 状态提示胶囊
+// MARK: - 独立提示浮层（不触发主视图重算）
 
-private extension View {
-    @ViewBuilder
-    func statusMessageOverlay(core: PlayerCore) -> some View {
-        overlay(alignment: .bottom) {
-            if let message = core.statusMessage {
+private struct ToastOverlayView: View {
+    @EnvironmentObject private var overlay: OverlayState
+
+    var body: some View {
+        Group {
+            if let toast = overlay.toast {
+                Text(toast)
+                    .font(.system(.callout, design: .rounded))
+                    .monospacedDigit()
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 96)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: overlay.toast)
+    }
+}
+
+private struct StatusMessageOverlayView: View {
+    @EnvironmentObject private var overlay: OverlayState
+
+    var body: some View {
+        Group {
+            if let message = overlay.statusMessage {
                 Text(message)
                     .font(.callout)
                     .lineLimit(2)
@@ -294,11 +286,11 @@ private extension View {
                     .transition(.opacity)
                     .task(id: message) {
                         try? await Task.sleep(for: .seconds(2))
-                        core.statusMessage = nil
+                        overlay.statusMessage = nil
                     }
                     .allowsHitTesting(false)
             }
         }
-        .animation(.easeInOut(duration: 0.15), value: core.statusMessage)
+        .animation(.easeInOut(duration: 0.15), value: overlay.statusMessage)
     }
 }

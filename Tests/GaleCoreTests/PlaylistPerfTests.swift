@@ -63,6 +63,39 @@ final class PlaylistPerfTests: XCTestCase {
         XCTAssertEqual(result.counts.withChapters, 0)
         XCTAssertEqual(result.counts.chapters, 0)
     }
+
+    func testLargeListSortAndRemoveMissingStayWithinBudget() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gale-perf-unit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var nodes: [PlaylistNode] = []
+        nodes.reserveCapacity(2000)
+        for i in 0..<2000 {
+            let p = dir.appendingPathComponent("ep_\(2000 - i).mp4")
+            nodes.append(PlaylistNode(name: p.lastPathComponent, url: Playlist.canonical(p), isFolder: false))
+        }
+
+        let startSort = Date()
+        let sorted = PlaylistSortOrder.sort(nodes, by: .nameAscending)
+        let sortElapsed = Date().timeIntervalSince(startSort)
+        XCTAssertEqual(sorted.first?.name, "ep_1.mp4")
+        XCTAssertLessThan(sortElapsed, 0.25, "2000 项名称自然序排序耗时过长：\(sortElapsed)s")
+
+        let playlist = Playlist(directory: dir.appendingPathComponent("store"))
+        playlist.add(nodes: [PlaylistNode(name: "Bulk", url: Playlist.canonical(dir), isFolder: true, children: sorted)], clearExisting: true)
+        playlist.flushSync()
+
+        let toRemove = Set(sorted.prefix(500).map(\.url.path))
+        let startCleanup = Date()
+        let cleanup = playlist.removeMissing(paths: toRemove, pruneEmptyFolders: true)
+        playlist.flushSync()
+        let cleanupElapsed = Date().timeIntervalSince(startCleanup)
+        XCTAssertEqual(cleanup.removedMediaCount, 500)
+        XCTAssertEqual(playlist.mediaCount, 1500)
+        XCTAssertLessThan(cleanupElapsed, 0.35, "2000 项清理 500 项+落盘耗时过长：\(cleanupElapsed)s")
+    }
 }
 
 /// ExportedPlaylist 解码用（与 PlaylistExporter 内部结构一致的最小投影）。

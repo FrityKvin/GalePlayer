@@ -42,6 +42,8 @@ final class MPVGLView: NSOpenGLView, @unchecked Sendable {
     private var renderContext: OpaquePointer?
     private var pendingClient: MPVClient?
     private var isTearingDown = false
+    private let renderScheduleLock = NSLock()
+    private var renderScheduled = false
 
 
     /// 交给 mpv 的回调上下文指针，由 `passRetained` 产生 —— 即 mpv 侧对本视图的 +1 引用。
@@ -331,12 +333,20 @@ final class MPVGLView: NSOpenGLView, @unchecked Sendable {
         ) / 1e9
     }
 
-    /// mpv 更新回调（mpv 内部线程）→ 只派发一次主线程渲染。
-    ///
-    /// 真正决定「要不要画」的是 `render()` 里的 `mpv_render_context_update()`，
-    /// 这里无条件唤醒即可 —— 多唤醒的代价只是一次状态检查。
+    /// mpv 更新回调（mpv 内部线程）→ 合并派发主线程渲染（主队列上最多保留 1 个待渲染任务）。
     fileprivate func requestRenderFromMPVThread() {
+        renderScheduleLock.lock()
+        if renderScheduled {
+            renderScheduleLock.unlock()
+            return
+        }
+        renderScheduled = true
+        renderScheduleLock.unlock()
+
         DispatchQueue.main.async { [self] in
+            renderScheduleLock.lock()
+            renderScheduled = false
+            renderScheduleLock.unlock()
             guard !isTearingDown else { return }
             render()
         }

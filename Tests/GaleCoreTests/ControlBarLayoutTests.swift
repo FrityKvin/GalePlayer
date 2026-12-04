@@ -54,4 +54,11 @@ final class ControlBarLayoutTests: XCTestCase {
         XCTAssertEqual(ControlBarLayout.totalHeight, 76,
                        "控制栏总高应保持 76pt（改变它需要同步更新 gap 断言）")
     }
+
+    /// 宽音量条门禁：三档密度均保留足够宽敞的音量滑条。
+    func testVolumeSliderWidthsAreGenerous() {
+        XCTAssertGreaterThanOrEqual(ControlBarLayout.volumeWidthFull, 130)
+        XCTAssertGreaterThanOrEqual(ControlBarLayout.volumeWidthMedium, 100)
+        XCTAssertGreaterThanOrEqual(ControlBarLayout.volumeWidthCompact, 80)
+    }
 }

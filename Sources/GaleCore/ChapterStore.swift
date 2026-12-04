@@ -36,6 +36,7 @@ public final class ChapterStore: @unchecked Sendable {
     private struct FileSignature: Equatable {
         let size: Int
         let modified: TimeInterval
+        let inode: UInt64
     }
 
     public init(directory: URL) {
@@ -46,13 +47,43 @@ public final class ChapterStore: @unchecked Sendable {
     }
 
     public func book(for mediaKey: String) -> ChapterBook? {
+        reloadIfChangedOnDisk()
         lock.lock(); defer { lock.unlock() }
         return books[mediaKey]
     }
 
     public func allBooks() -> [ChapterBook] {
+        reloadIfChangedOnDisk()
         lock.lock(); defer { lock.unlock() }
         return books.values.sorted { $0.mediaKey < $1.mediaKey }
+    }
+
+    /// 磁盘若有其他实例写入（size/mtime/inode 变更），在文件锁保护下重读并更新内存副本。
+    @discardableResult
+    public func reloadIfChangedOnDisk() -> Bool {
+        let diskSignature = Self.signature(of: fileURL)
+        lock.lock()
+        let unchanged = (diskSignature == lastKnownSignature)
+        lock.unlock()
+        if unchanged { return false }
+
+        let reloaded = FileLock.withLock(lockURL.path) { () -> Bool in
+            let currentSig = Self.signature(of: fileURL)
+            lock.lock()
+            let stillSame = (currentSig == lastKnownSignature)
+            lock.unlock()
+            if stillSame { return false }
+
+            if let diskBooks = Self.readFromDisk(fileURL) {
+                lock.lock()
+                books = diskBooks
+                lastKnownSignature = currentSig
+                lock.unlock()
+                return true
+            }
+            return false
+        }
+        return reloaded ?? false
     }
 
     /// 写入一个关键帧集合（空集合 = 删除该 mediaKey）。
@@ -71,6 +102,59 @@ public final class ChapterStore: @unchecked Sendable {
         saveMerging(changedKey: book.mediaKey, value: book.isEmpty ? nil : book)
     }
 
+    /// 导入/合并单个关键帧集合：与磁盘同 `mediaKey` 的关键帧取并集（绝不覆盖清零已有关键帧）。
+    public func merge(_ incoming: ChapterBook) {
+        mergeBatch([incoming])
+    }
+
+    /// 批量合并关键帧集合：在单次 `FileLock` 内重读最新磁盘状态、逐项取时间点并集并写盘一次。
+    public func mergeBatch(_ incoming: [ChapterBook]) {
+        let nonEmpty = incoming.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return }
+
+        _ = FileLock.withLock(lockURL.path) {
+            let diskSignature = Self.signature(of: fileURL)
+            var base: [String: ChapterBook]
+            let canSkipRead: Bool = {
+                lock.lock(); defer { lock.unlock() }
+                return diskSignature != nil && diskSignature == lastKnownSignature
+            }()
+            if canSkipRead {
+                lock.lock()
+                base = books
+                lock.unlock()
+            } else {
+                base = Self.readFromDisk(fileURL) ?? {
+                    lock.lock(); defer { lock.unlock() }
+                    return books
+                }()
+            }
+
+            for item in nonEmpty {
+                if var existing = base[item.mediaKey] {
+                    for time in item.times {
+                        existing.add(at: Double(time))
+                    }
+                    if existing.title.isEmpty && !item.title.isEmpty {
+                        existing.title = item.title
+                    }
+                    base[item.mediaKey] = existing
+                } else {
+                    base[item.mediaKey] = item
+                }
+            }
+
+            let wrote = Self.writeToDisk(base, url: fileURL)
+            let newSig = wrote ? Self.signature(of: fileURL) : nil
+            lock.lock()
+            books = base
+            if let newSig {
+                lastKnownSignature = newSig
+            }
+            lock.unlock()
+        }
+    }
+
     public func remove(mediaKey: String) {
         lock.lock()
         books.removeValue(forKey: mediaKey)
@@ -87,8 +171,8 @@ public final class ChapterStore: @unchecked Sendable {
         }
         lock.lock()
         books = decoded
-        lock.unlock()
         lastKnownSignature = Self.signature(of: fileURL)
+        lock.unlock()
     }
 
     private static func signature(of url: URL) -> FileSignature? {
@@ -96,7 +180,8 @@ public final class ChapterStore: @unchecked Sendable {
               let size = attrs[.size] as? Int,
               let modified = attrs[.modificationDate] as? Date
         else { return nil }
-        return FileSignature(size: size, modified: modified.timeIntervalSince1970)
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return FileSignature(size: size, modified: modified.timeIntervalSince1970, inode: inode)
     }
 
     // MARK: - 磁盘写（合并）
@@ -108,11 +193,15 @@ public final class ChapterStore: @unchecked Sendable {
     ///   - value: 新的 book；nil 表示删除该 key。
     private func saveMerging(changedKey: String, value: ChapterBook?) {
         _ = FileLock.withLock(lockURL.path) {
-            // ① 磁盘状态若未变化（size+mtime 相同），无需重读 —— 直接用自己的内存副本。
+            // ① 磁盘状态若未变化（size+mtime+inode 相同），无需重读 —— 直接用自己的内存副本。
             //    这是「串行写入」路径的快速通道，避免每次写都白解析一遍大文件。
             let diskSignature = Self.signature(of: fileURL)
             var base: [String: ChapterBook]
-            if let diskSignature, diskSignature == lastKnownSignature {
+            let canSkipRead: Bool = {
+                lock.lock(); defer { lock.unlock() }
+                return diskSignature != nil && diskSignature == lastKnownSignature
+            }()
+            if canSkipRead {
                 lock.lock()
                 base = books
                 lock.unlock()
@@ -133,12 +222,13 @@ public final class ChapterStore: @unchecked Sendable {
 
             // ④ 写回 + 更新本实例的内存副本与签名
             let wrote = Self.writeToDisk(base, url: fileURL)
+            let newSig = wrote ? Self.signature(of: fileURL) : nil
             lock.lock()
             books = base
-            lock.unlock()
-            if wrote {
-                lastKnownSignature = Self.signature(of: fileURL)
+            if let newSig {
+                lastKnownSignature = newSig
             }
+            lock.unlock()
         }
     }
 
@@ -149,7 +239,7 @@ public final class ChapterStore: @unchecked Sendable {
 
     @discardableResult
     private static func writeToDisk(_ books: [String: ChapterBook], url: URL) -> Bool {
-        guard let data = try? JSONEncoder.sorted.encode(books) else { return false }
+        guard let data = try? JSONEncoder.compact.encode(books) else { return false }
         do {
             try data.write(to: url, options: .atomic)
             return true
@@ -164,5 +254,9 @@ extension JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return encoder
+    }
+
+    static var compact: JSONEncoder {
+        JSONEncoder()
     }
 }

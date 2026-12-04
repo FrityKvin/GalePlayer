@@ -58,12 +58,34 @@ public struct PlaybackHistory: Codable, Equatable, Sendable {
     public func save(to url: URL) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(self) else { return }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true
         )
         try? data.write(to: url, options: .atomic)
+    }
+
+    /// 跨进程安全合并写：在 `.lock` 文件锁下重读磁盘、只更新单个媒体的进度键再写回，
+    /// 避免多开窗口定时落盘相互覆盖。
+    public static func saveMerging(
+        url mediaURL: URL,
+        entry: Entry?,
+        to historyURL: URL,
+        expirationDays: Double = 30
+    ) {
+        let lockURL = historyURL.appendingPathExtension("lock")
+        let mediaKey = key(for: mediaURL)
+        _ = FileLock.withLock(lockURL.path) {
+            var disk = load(from: historyURL)
+            disk.expirationDays = expirationDays
+            if let entry {
+                disk.entries[mediaKey] = entry
+            } else {
+                disk.entries.removeValue(forKey: mediaKey)
+            }
+            disk.prune()
+            disk.save(to: historyURL)
+        }
     }
 
     // MARK: - 记录

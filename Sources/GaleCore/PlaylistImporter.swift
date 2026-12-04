@@ -74,7 +74,7 @@ public enum PlaylistImporter {
 
         func build(_ raw: [String: Any]) -> PlaylistNode {
             let path = raw["path"] as? String ?? ""
-            let url = URL(fileURLWithPath: path)
+            let url = Playlist.canonical(URL(fileURLWithPath: path))
             if let times = raw["chapters"] as? [Int], !times.isEmpty {
                 chapters[url.path] = times.sorted()
             }

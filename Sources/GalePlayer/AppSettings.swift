@@ -11,6 +11,10 @@ final class AppSettings: ObservableObject {
 
     @Published private(set) var playlistItems: [PlaylistNode] = []
     @Published private(set) var recents: [URL] = []
+    @Published private(set) var sortOrder: PlaylistSortOrder = .nameAscending
+    @Published private(set) var playlistRevision: UInt64 = 0
+    @Published private(set) var isCleaningMissing: Bool = false
+
     @Published var imageMode: Bool = false { didSet { playlist.imageMode = imageMode } }
     @Published var clearOnExit: Bool = false
     @Published var clearOnOpen: Bool = false
@@ -21,7 +25,6 @@ final class AppSettings: ObservableObject {
     @Published private(set) var seekStepSeconds: Int = 10
 
     /// 可选范围（UI 与写入都以此为准，避免落盘脏数据）。
-    /// 纯常量，标记为 nonisolated 以便后台线程的自检也能读。
     nonisolated static let seekStepRange = 1...60
 
     private enum Key {
@@ -36,10 +39,10 @@ final class AppSettings: ObservableObject {
         self.directory = directory
         self.playlist = Playlist(directory: directory)
         self.imageMode = playlist.imageMode
+        self.sortOrder = playlist.sortOrder
         self.clearOnExit = defaults.bool(forKey: Key.clearOnExit)
         self.clearOnOpen = defaults.bool(forKey: Key.clearOnOpen)
         self.restartOnEnd = defaults.bool(forKey: Key.restartOnEnd)
-        // 落盘值可能被手改或来自旧版本，统一夹到合法区间
         let storedStep = defaults.integer(forKey: Key.seekStep)
         self.seekStepSeconds = Self.clampSeekStep(storedStep == 0 ? 10 : storedStep)
 
@@ -49,32 +52,53 @@ final class AppSettings: ObservableObject {
         self.screenshotDirectory = saved.map { URL(fileURLWithPath: $0) } ?? pictures.appendingPathComponent("Gale")
 
         refresh()
-        // 启动即打缺失标记：重启后一眼看出哪些文件已经不在了（Kevin 报的缺陷场景之一）
-        refreshMissingFiles()
+        // 启动异步探测缺失文件，不阻塞主线程启动
+        refreshMissingFilesAsync()
     }
 
-    /// 播放顺序的媒体项缓存。
-    ///
-    /// 不再每次访问都 flatMap：列表变化时在 `refresh()` 里重算一次。
-    /// 视图里多处访问它（队列、头部计数、双击播放），每次重算 2000 项不划算。
+    /// 播放顺序的媒体项缓存与 O(1) 索引。
     private(set) var orderedMediaCache: [PlaylistNode] = []
     private(set) var mediaCountCache = 0
+    private var nodeByID: [UUID: PlaylistNode] = [:]
+    private var nodeByPath: [String: PlaylistNode] = [:]
 
     /// 判定为「文件不在本机」的媒体路径集合（已规范化）。
-    ///
-    /// @Published：行渲染只做 `contains` 判断，不打新的文件系统调用。
-    /// 只在列表内容变化（启动 / 追加 / 导入 / 删除后）或播放跳过时更新，
-    /// 不做实时 watcher——文件恢复后下一次全表刷新自动摘掉标记。
     @Published private(set) var missingMediaPaths: Set<String> = []
 
-    /// 全表刷新缺失标记：对列表里全部媒体路径做一次 fileExists。
-    ///
-    /// 2000 项约 2000 次 stat（一次性、毫秒级）；列表不变就不重复跑，
-    /// 行渲染路径上恒为零文件系统调用（保住长列表性能）。
-    func refreshMissingFiles() {
+    private var missingScanTask: Task<Void, Never>?
+    private var missingScanGeneration: UInt64 = 0
+
+    /// 异步全表刷新缺失标记：在后台线程执行 `fileExists`，回到主线程仅在集合变化时发布更新。
+    func refreshMissingFilesAsync() {
+        missingScanTask?.cancel()
+        missingScanGeneration &+= 1
+        let generation = missingScanGeneration
         let paths = MissingFiles.mediaPaths(from: playlistItems)
-        missingMediaPaths = MissingFiles.missing(in: paths) { path in
+
+        missingScanTask = Task.detached(priority: .utility) { [weak self] in
+            let found = MissingFiles.missing(in: paths) { path in
+                FileManager.default.fileExists(atPath: path)
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.missingScanGeneration == generation else { return }
+                if self.missingMediaPaths != found {
+                    self.missingMediaPaths = found
+                }
+            }
+        }
+    }
+
+    /// 同步全表刷新缺失标记（供 `MissingFileTest` 自检使用）。
+    func refreshMissingFiles() {
+        missingScanTask?.cancel()
+        missingScanGeneration &+= 1
+        let paths = MissingFiles.mediaPaths(from: playlistItems)
+        let found = MissingFiles.missing(in: paths) { path in
             FileManager.default.fileExists(atPath: path)
+        }
+        if missingMediaPaths != found {
+            missingMediaPaths = found
         }
     }
 
@@ -85,10 +109,64 @@ final class AppSettings: ObservableObject {
     }
 
     func refresh() {
-        playlistItems = playlist.items
+        let items = playlist.items
+        playlistItems = items
         recents = playlist.recents
+        sortOrder = playlist.sortOrder
         orderedMediaCache = playlist.orderedMedia
-        mediaCountCache = playlist.mediaCount
+        mediaCountCache = orderedMediaCache.count
+        rebuildIndexes(from: items)
+        playlistRevision &+= 1
+    }
+
+    private func rebuildIndexes(from items: [PlaylistNode]) {
+        var idMap = [UUID: PlaylistNode]()
+        var pathMap = [String: PlaylistNode]()
+        func walk(_ nodes: [PlaylistNode]) {
+            for node in nodes {
+                idMap[node.id] = node
+                if !node.resolvedIsFolder {
+                    pathMap[node.url.standardizedFileURL.path] = node
+                }
+                if let children = node.children {
+                    walk(children)
+                }
+            }
+        }
+        walk(items)
+        nodeByID = idMap
+        nodeByPath = pathMap
+    }
+
+    func node(for id: UUID) -> PlaylistNode? {
+        nodeByID[id]
+    }
+
+    func node(forPath path: String) -> PlaylistNode? {
+        nodeByPath[path]
+    }
+
+    func isFavorite(forPath path: String?) -> Bool {
+        guard let path else { return false }
+        return nodeByPath[path]?.isFavorite ?? false
+    }
+
+    /// 收集指定 ID（含其下所有子节点）的规范化媒体路径与节点 ID。
+    func descendantsInfo(for ids: Set<UUID>) -> (ids: Set<UUID>, mediaPaths: Set<String>) {
+        var allIDs = ids
+        var mediaPaths = Set<String>()
+        for id in ids {
+            guard let node = nodeByID[id] else { continue }
+            if node.resolvedIsFolder {
+                for child in node.flattenedMedia {
+                    allIDs.insert(child.id)
+                    mediaPaths.insert(child.url.standardizedFileURL.path)
+                }
+            } else {
+                mediaPaths.insert(node.url.standardizedFileURL.path)
+            }
+        }
+        return (allIDs, mediaPaths)
     }
 
     var orderedMedia: [PlaylistNode] { orderedMediaCache }
@@ -97,33 +175,49 @@ final class AppSettings: ObservableObject {
     func addFiles(_ urls: [URL]) {
         playlist.add(files: urls, clearExisting: clearOnOpen)
         refresh()
-        refreshMissingFiles()
+        refreshMissingFilesAsync()
     }
 
     func addFolder(_ url: URL) {
         playlist.add(folder: url, clearExisting: clearOnOpen)
         refresh()
-        refreshMissingFiles()
+        refreshMissingFilesAsync()
     }
 
     func remove(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let removed = descendantsInfo(for: ids)
         playlist.remove(ids: ids)
         refresh()
-        refreshMissingFiles()
+        // 增量扣减缺失集合，绝不在主线程重扫 1000+ 文件
+        if !removed.mediaPaths.isEmpty {
+            let updated = missingMediaPaths.subtracting(removed.mediaPaths)
+            if updated != missingMediaPaths {
+                missingMediaPaths = updated
+            }
+        }
     }
 
     func clearPlaylist() {
         playlist.clear()
         refresh()
+        if !missingMediaPaths.isEmpty {
+            missingMediaPaths = []
+        }
     }
 
     func clearRecents() {
         playlist.clearRecents()
-        refresh()
+        recents = playlist.recents
     }
 
     func move(fromOffsets: IndexSet, toOffset: Int) {
         playlist.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        refresh()
+    }
+
+    func setSortOrder(_ order: PlaylistSortOrder) {
+        playlist.setSortOrder(order, resortExisting: true)
         refresh()
     }
 
@@ -162,7 +256,7 @@ final class AppSettings: ObservableObject {
     func addNodes(_ nodes: [PlaylistNode]) {
         playlist.addNodes(nodes)
         refresh()
-        refreshMissingFiles()
+        refreshMissingFilesAsync()
     }
 
     /// 星标：写入播放列表并刷新 UI（排序不变）。
@@ -174,6 +268,44 @@ final class AppSettings: ObservableObject {
     func setFavorite(_ ids: Set<UUID>, to value: Bool) {
         playlist.setFavorite(ids, to: value)
         refresh()
+    }
+
+    /// 一键清理失效影片（并自动移除变空的文件夹节点）。
+    func cleanMissingFiles() async -> Playlist.CleanupResult {
+        guard !isCleaningMissing else {
+            return Playlist.CleanupResult(removedMediaCount: 0, removedFolderCount: 0, removedIDs: [])
+        }
+        isCleaningMissing = true
+        defer { isCleaningMissing = false }
+
+        if playlist.reloadIfChangedOnDisk() {
+            refresh()
+        }
+
+        let paths = MissingFiles.mediaPaths(from: playlistItems)
+        let missing = await Task.detached(priority: .utility) {
+            MissingFiles.missing(in: paths) { path in
+                FileManager.default.fileExists(atPath: path)
+            }
+        }.value
+
+        guard !missing.isEmpty else {
+            if !missingMediaPaths.isEmpty { missingMediaPaths = [] }
+            return Playlist.CleanupResult(removedMediaCount: 0, removedFolderCount: 0, removedIDs: [])
+        }
+
+        let result = playlist.removeMissing(paths: missing, pruneEmptyFolders: true)
+        missingMediaPaths = missingMediaPaths.subtracting(missing)
+        refresh()
+        return result
+    }
+
+    /// 磁盘若有其他窗口写入，增量刷新本地视图。
+    func reloadIfChangedOnDisk() {
+        if playlist.reloadIfChangedOnDisk() {
+            refresh()
+            refreshMissingFilesAsync()
+        }
     }
 
     func setScreenshotDirectory(_ url: URL) {

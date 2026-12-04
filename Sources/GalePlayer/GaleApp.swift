@@ -73,7 +73,10 @@ struct GaleApp: App {
         WindowGroup("Gale") {
             ContentView()
                 .environmentObject(core)
-            .environmentObject(core.clock)
+                .environmentObject(core.clock)
+                .environmentObject(core.audio)
+                .environmentObject(core.overlay)
+                .environmentObject(core.selectionState)
                 .environmentObject(settings)
                 .environmentObject(hotKeys)
                 .frame(minWidth: 720, minHeight: 460)
@@ -290,6 +293,16 @@ struct GaleCommands: Commands {
                     Button("清空最近播放") { settings.clearRecents() }
                 }
             }
+        }
+
+        // 编辑：一键清理失效影片（放在系统原生粘贴板命令后）
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            let missingCount = settings.missingMediaPaths.count
+            Button(missingCount > 0 ? "清理失效影片（\(missingCount)）" : "清理失效影片") {
+                core.cleanMissingFiles()
+            }
+            .disabled(settings.playlistItems.isEmpty || settings.isCleaningMissing)
         }
 
         // 播放
