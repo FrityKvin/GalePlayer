@@ -1,154 +1,154 @@
 # Gale Player
 
-macOS 原生视频播放器（Apple Silicon，macOS 14+），基于 libmpv / FFmpeg 9 内核。
+Native macOS video player for Apple Silicon (macOS 14+), powered by libmpv and FFmpeg 9.
 
-万能格式、关键帧标记、播放列表管理、播放进度记忆——常用功能齐全，交互简洁顺手。
+Broad format support, keyframe markers, playlist management, and playback resume — full-featured with a clean, responsive experience.
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue) ![arm64](https://img.shields.io/badge/arch-arm64-green) ![license](https://img.shields.io/badge/license-GPL--2.0--or--later-orange)
 
-## 下载安装
+**English** | [简体中文](README.zh-CN.md)
 
-从 [Releases](https://github.com/FrityKvin/GalePlayer/releases/latest) 下载最新 DMG：
+## Download & Install
 
-1. 打开 DMG，把 **Gale Player** 拖进「Applications」文件夹
-2. **首次打开**：右键点击 App →「打开」→ 在弹窗里再点一次「打开」
-   （未做 Apple 公证时的标准动作，只需做一次；或在终端执行
-   `xattr -dr com.apple.quarantine "/Applications/Gale Player.app"`）
-3. 需要 Apple Silicon（M 系列）芯片，macOS 14 或更高版本
+Download the latest DMG from [Releases](https://github.com/FrityKvin/GalePlayer/releases/latest):
 
-## 功能
+1. Open the DMG and drag **Gale Player** into the `Applications` folder
+2. **First launch**: Right-click the app → **Open** → click **Open** again in the dialog
+   (standard one-time step for unnotarized builds; or run
+   `xattr -dr com.apple.quarantine "/Applications/Gale Player.app"` in Terminal)
+3. Requires Apple Silicon (M-series) and macOS 14 or later
 
-### 播放
+## Features
 
-- **万能格式**：RMVB / HEVC(H.265) / AV1 / VP9 / H.264 / MKV / FLV / WMV…（VideoToolbox 硬解，4K 流畅）
-- 双击画面进/出全屏；单击画面播放/暂停
-- 滚轮控制：纵向滚轮调音量，横向滚轮（或 ⇧+纵向）调进度，中键拖动调音量
-- 播放速度 0.5x–2.0x；截图自动存到「图片/Gale」；媒体键（F7/F8/F9）支持
-- 画面变换：顺时针/逆时针旋转 90°、水平镜像（画面实时生效，可叠加）
-- **音量调节即时跟手**：异步非阻塞调节，拖动宽音量条、滚轮、中键都立刻生效，没有滞后
-- **底部控制栏均衡布局**：加宽音量条（支持百分比显示）、左下角一键为当前影片加星标、5 键居中主播放控制
+### Playback
 
-### 关键帧
+- **Broad format support**: RMVB / HEVC (H.265) / AV1 / VP9 / H.264 / MKV / FLV / WMV… (smooth 4K playback via VideoToolbox hardware decoding)
+- Double-click video to toggle fullscreen; single-click to play/pause
+- Scroll & mouse controls: vertical scroll for volume, horizontal scroll (or ⇧+vertical scroll) to seek, middle-button drag for volume
+- Playback speed 0.5x–2.0x; screenshots saved automatically to `Pictures/Gale`; media key support (`F7`/`F8`/`F9`)
+- Video transforms: 90° clockwise/counterclockwise rotation and horizontal mirror (applied live and stackable)
+- **Instant, responsive volume control**: async non-blocking updates — dragging the wide volume slider, scrolling, or middle-dragging takes effect immediately without lag
+- **Balanced bottom control bar**: wider volume slider (with percentage readout), one-click star button on the bottom-left for the current video, and a centered 5-button playback cluster
 
-给单个视频打关键帧，随时一键跳回：
+### Keyframes
 
-- ⌘A 添加 · ⌘D 删除 · ⌘N 上一个 · ⌘P 下一个
-- 进度条上显示关键帧标记点
-- 关键帧跟着视频文件走：导出播放列表时一起带走，导入即恢复
-- **多开窗口同步与数据保护**：多开窗口编辑关键帧与星标均安全合并，切回窗口自动同步磁盘最新变更；导入列表自动合并已有星标与关键帧不丢失
+Mark keyframes in any video and jump back anytime:
 
-### 播放列表
+- `⌘A` Add · `⌘D` Delete · `⌘N` Previous · `⌘P` Next
+- Keyframe markers displayed directly on the seek bar
+- Keyframes travel with each video file: bundled on playlist export and restored on import
+- **Multi-window sync & data protection**: edits to keyframes and favorites across multiple windows merge safely and sync automatically when returning to a window; importing a playlist merges existing stars and keyframes without overwriting them
 
-- 拖入文件或**整个文件夹**（自动扫描内部媒体），文件夹折叠显示
-- **文件夹内支持多种排序方式**：列表头部可按名称自然序（A→Z / Z→A）、创建日期、修改日期或保持拖入顺序排列文件夹内影片，同时保留手动拖拽文件夹顺序的自由
-- 自动高亮正在播放的文件，所在文件夹自动展开
-- 星标收藏（底部控制栏星标按钮、行内星号或右键菜单）
-- 导出 / 导入播放列表（层级、星标、关键帧一起带走）
-- 全屏时鼠标贴近屏幕右缘出现箭头，点击弹出播放列表浮层，鼠标离开自动收起
-- 文件在磁盘上被删除/移走后：列表里该项**打灰色+红色感叹号**，播放到它时自动跳过并提示「文件不存在，已跳过」，不再卡住；移除灰标项秒级响应不卡顿
-- **一键清理失效影片**：顶部菜单栏「编辑 → 清理失效影片」可一次性清理全部失效项并自动移除变空的文件夹
-- 文件夹内容有变化时，**把同一个文件夹再拖进列表**即可同步：新增的影片按当前排序规则插对位置、磁盘上删掉的影片移出去；已有条目的星标与选中状态不受影响
-- **千级长列表优化**：超过 1000 项媒体列表滚动、折叠、移除与导入导出依旧流畅跟手
-- 控制栏布局：进度条与播放按钮之间有足够间距，拖动进度条时不会误触播放控件
+### Playlist
 
-### 记忆
+- Drag and drop individual files or **entire folders** (recursively scanned into collapsible folder groups)
+- **Flexible per-folder sorting**: sort items inside folders from the list header by natural name order (`A→Z` / `Z→A`), creation date, modification date, or drop order, while keeping manual drag-and-drop ordering for top-level folders
+- Automatically highlights the currently playing item and expands its parent folder
+- Star favorites (via the bottom control bar button, row star button, or context menu)
+- Export / import playlists (preserving folder hierarchy, stars, and keyframes)
+- In fullscreen, moving the cursor near the right screen edge reveals a tab to pop out the playlist overlay, auto-hiding when the cursor leaves
+- Missing-file handling: files removed or moved on disk appear **dimmed with a red exclamation mark**, are skipped automatically with a toast (`File does not exist, skipped`) when reached during playback, and can be removed without stalling
+- **One-click missing-item cleanup**: **Edit → Clean Up Missing Items** removes all missing entries at once and prunes folders that become empty
+- Resync folders in place: **drag the same folder back into the playlist** to insert newly added files in sort order and remove deleted ones while keeping existing stars and selection
+- **Optimized for 1,000+ item playlists**: smooth scrolling, expanding/collapsing, removal, and import/export at scale
+- Spacious control-bar layout: comfortable gap between the seek bar and playback buttons prevents accidental clicks while scrubbing
 
-- **播放进度**：播放过的文件下次打开自动跳回上次位置（开头 10 秒内不记、看完自动清除、30 天未播过期）
-- 窗口位置、音量、播放速度、文件夹展开状态都记住
+### Session Memory
 
-### 更新
+- **Playback resume**: automatically seeks back to your last position on reopen (skips the first 10s, clears upon finishing, and expires after 30 days)
+- Remembers window position, volume, playback speed, and folder expansion states
 
-- 启动自动检查新版本（每天最多一次，失败静默；可在设置里关闭），也可应用菜单「检查更新…」手动检查
-- 发现新版弹窗提示，一键前往下载
+### Updates
 
-## 默认快捷键
+- Checks for updates automatically on launch (at most once per day, fails silently; can be disabled in Settings), or manually via **Check for Updates…** in the app menu
+- Prompts with release notes and a one-click download button when a new version is available
 
-| 动作 | 按键 |
+## Default Shortcuts
+
+| Action | Shortcut |
 |---|---|
-| 播放 / 暂停 | 空格 |
-| 快退 / 快进 N 秒 | ← / → |
-| 快退 / 快进 60 秒 | ⇧← / ⇧→ |
-| 上一个 / 下一个视频 | ⌘↑ / ⌘↓ |
-| 添加 / 删除关键帧 | ⌘A / ⌘D |
-| 上一个 / 下一个关键帧 | ⌘N / ⌘P |
-| 音量 | ↑ / ↓ |
-| 静音 | ⌘M |
-| 截图 | ⌘S |
-| 全屏 | ⌘F |
-| 窗口置顶 | ⌘T |
-| 顺时针 / 逆时针旋转 | ⌥⌘E / ⌘E |
-| 镜像画面 | ⌘R |
-| 打开文件 / 文件夹 | ⌘O / ⇧⌘O |
-| 导出 / 导入播放列表 | ⇧⌘E / ⇧⌘I |
+| Play / Pause | Space |
+| Seek backward / forward N sec | ← / → |
+| Seek backward / forward 60 sec | ⇧← / ⇧→ |
+| Previous / Next video | ⌘↑ / ⌘↓ |
+| Add / Delete keyframe | ⌘A / ⌘D |
+| Previous / Next keyframe | ⌘N / ⌘P |
+| Volume up / down | ↑ / ↓ |
+| Mute | ⌘M |
+| Screenshot | ⌘S |
+| Fullscreen | ⌘F |
+| Always on top | ⌘T |
+| Rotate clockwise / counterclockwise | ⌥⌘E / ⌘E |
+| Mirror video | ⌘R |
+| Open file / folder | ⌘O / ⇧⌘O |
+| Export / Import playlist | ⇧⌘E / ⇧⌘I |
 
-所有快捷键都可以在 **设置 → 快捷键** 里改绑（点击方框后按下新组合键录制，Esc 取消）。
+All shortcuts can be rebound in **Settings → Shortcuts** (click a field and press a new key combination; press `Esc` to cancel).
 
-## 从源码构建
+## Build from Source
 
-需要 macOS 14+、Xcode（含命令行工具）、Homebrew 的 mpv：
+Requires macOS 14+, Xcode (with Command Line Tools), and Homebrew `mpv`:
 
 ```bash
 brew install mpv
 export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:$PKG_CONFIG_PATH"
 
-# 本机自用版（链接 Homebrew 的 libmpv）
+# Local development build (links Homebrew libmpv)
 ./Scripts/make_app.sh release
 
-# 分发版（依赖全部内嵌进 .app，产出 dist/*.dmg）
+# Distributable build (bundles all dependencies into .app and outputs dist/*.dmg)
 ./Scripts/make_dist.sh release
 
-# 单元测试
+# Unit tests
 swift test
 ```
 
-## 开发自检
+## Built-in Diagnostics
 
-App 内置一组命令行自检（回归验证用）：
+The app includes a suite of CLI self-tests for regression verification:
 
 ```bash
 BIN="build/Gale Player.app/Contents/MacOS/GalePlayer"
-"$BIN" --diagnose <媒体>       # 例：解码链路自检
+"$BIN" --diagnose <media>       # e.g., decode pipeline check
 ```
 
-| 自检 | 验证什么 |
+| Flag | What it verifies |
 |---|---|
-| `--diagnose <媒体>` | 解码器、分辨率、硬解、丢帧、窗口数 |
-| `--window-report <媒体>` | 窗口数量、全屏进出、多尺寸布局 |
-| `--hotkeys` | 当前生效键位表（含改绑标记） |
-| `--menu-test` | 菜单与 ⌘Q 路由 |
-| `--input-test <媒体>` | 快捷键真实生效（播放状态/进度变化） |
-| `--mouse-test <媒体>` | 单击暂停、双击全屏、控制条、右缘箭头 |
-| `--lifecycle-test <媒体>` | 视图反复重建无崩溃 |
-| `--ui-rebuild-test <媒体>` | 普通布局↔全屏切换 4 轮 |
-| `--resume-test <媒体> [秒]` | 播放进度记录→落盘→恢复 |
-| `--highlight-test <媒体…>` | 播放列表高亮跟随 |
-| `--folder-highlight-test <目录>` | 文件夹内高亮 + 「下一个」跟随 |
-| `--playlist-export-test <目录> <媒体>` | 导出→清空→导入闭环 |
-| `--missing-file-test <不存在路径> <正常媒体>` | 文件被删后：标记+跳过+推进，不卡死 |
-| `--folder-resync-test` | 同一文件夹再拖入：新增补进/消失移出/星标保留 |
-| `--scroll-conflict-test <媒体>` | 列表滚轮与音量互不干扰 |
-| `--update-check` | GitHub 更新检查链路 |
-| `--list-folder <目录>` | 文件夹扫描结果 |
+| `--diagnose <media>` | Decoder, resolution, hardware acceleration, dropped frames, window count |
+| `--window-report <media>` | Window count, fullscreen transitions, multi-size layout |
+| `--hotkeys` | Active shortcut table (including custom bindings) |
+| `--menu-test` | Menu items and `⌘Q` routing |
+| `--input-test <media>` | Live shortcut dispatch (play state / seek changes) |
+| `--mouse-test <media>` | Single-click pause, double-click fullscreen, control bar, right-edge tab |
+| `--lifecycle-test <media>` | Repeated view teardown/rebuild without crashes |
+| `--ui-rebuild-test <media>` | 4 rounds of windowed ↔ fullscreen layout rebuild |
+| `--resume-test <media> [sec]` | Playback position record → persist → restore |
+| `--highlight-test <media…>` | Active playlist item highlighting |
+| `--folder-highlight-test <dir>` | Highlighting inside folders + "Next" tracking |
+| `--playlist-export-test <dir> <media>` | Export → clear → import round-trip |
+| `--missing-file-test <missing> <valid>` | Missing file: dimmed badge + skip + advance without stalling |
+| `--folder-resync-test` | Re-dropping a folder: insert new / remove deleted / keep stars |
+| `--scroll-conflict-test <media>` | Playlist scrolling does not trigger volume changes |
+| `--update-check` | GitHub update check pipeline |
+| `--list-folder <dir>` | Folder scan output |
 
-## 代码结构
+## Project Structure
 
 ```
 Sources/
-  CMPV/               libmpv C 接口（SPM systemLibrary，走 pkg-config）
-  GaleCore/           纯逻辑层（仅 Foundation，可单测）
+  CMPV/               libmpv C interface (SPM systemLibrary via pkg-config)
+  GaleCore/           Pure logic layer (Foundation-only, unit-tested)
     Playlist / ChapterBook / PlaybackQueue / HotKeyStore / UpdateCheck …
-  GalePlayer/         GUI 层（SwiftUI + AppKit）
+  GalePlayer/         GUI layer (SwiftUI + AppKit)
     MPVClient / MPVGLView / PlayerCore / ContentView / ControlBar / SidebarPanel …
 Scripts/
-  make_app.sh         本机构建（链接 Homebrew libmpv）
-  make_dist.sh        分发打包（依赖内嵌 + DMG）
-  bundle_deps.py      依赖闭包内嵌与 @rpath 改写
-  make_licenses.py    第三方许可证收集
-  verify_dist.py      自包含校验（出包门禁）
+  make_app.sh         Local build (links Homebrew libmpv)
+  make_dist.sh        Distribution build (bundled deps + DMG)
+  bundle_deps.py      Dependency closure bundling & @rpath rewriting
+  make_licenses.py    Third-party license collection
+  verify_dist.py      Self-containment check (release gate)
 ```
 
-## 许可证
+## License
 
-本项目按 GPL-2.0-or-later 发布。分发包内嵌了 mpv、FFmpeg 等第三方组件，
-它们的许可证全文见 App 包内 `Contents/Resources/licenses/`
-（`THIRD-PARTY-NOTICES.md` 列出各组件版本、许可证与源码地址）。
+Released under GPL-2.0-or-later. Distributable packages embed third-party libraries including mpv and FFmpeg; full license texts are included inside the app bundle under `Contents/Resources/licenses/` (`THIRD-PARTY-NOTICES.md` lists each component's version, license, and source URL).
