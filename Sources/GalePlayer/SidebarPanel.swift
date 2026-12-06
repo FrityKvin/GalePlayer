@@ -118,30 +118,10 @@ struct PlaylistPanel: View {
                 .foregroundStyle(.secondary)
             Spacer()
 
-            Menu {
-                ForEach(PlaylistSortOrder.allCases, id: \.rawValue) { order in
-                    Button {
-                        settings.setSortOrder(order)
-                    } label: {
-                        if settings.sortOrder == order {
-                            Label(order.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(order.displayName)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 10))
-                    Text(settings.sortOrder.shortLabel)
-                        .font(.caption)
-                }
-                .foregroundStyle(.secondary)
+            SortOrderMenuButton(sortOrder: settings.sortOrder) { order in
+                settings.setSortOrder(order)
             }
-            .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("文件夹内影片排序方式（不影响文件夹顺序）")
 
             // 图文 / 文字两种模式
             Picker("", selection: $settings.imageMode) {
@@ -627,5 +607,70 @@ struct ChapterPanel: View {
         }
         .controlSize(.small)
         .padding(8)
+    }
+}
+
+/// 原生 AppKit 排序下拉按钮：避免 SwiftUI `Menu` 在 `HSplitView`/悬停刷新下闪开闪关。
+private struct SortOrderMenuButton: NSViewRepresentable {
+    let sortOrder: PlaylistSortOrder
+    let onSelect: (PlaylistSortOrder) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelect: onSelect)
+    }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: sortOrder.shortLabel, target: context.coordinator, action: #selector(Coordinator.openMenu(_:)))
+        button.isBordered = false
+        button.imagePosition = .imageLeading
+        button.font = .systemFont(ofSize: 11)
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = "文件夹内影片排序方式（不影响文件夹顺序）"
+        button.sendAction(on: .leftMouseDown)
+        let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        button.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: "排序方式")?
+            .withSymbolConfiguration(config)
+        button.sizeToFit()
+        context.coordinator.currentOrder = sortOrder
+        return button
+    }
+
+    func updateNSView(_ nsView: NSButton, context: Context) {
+        context.coordinator.onSelect = onSelect
+        context.coordinator.currentOrder = sortOrder
+        if nsView.title != sortOrder.shortLabel {
+            nsView.title = sortOrder.shortLabel
+            nsView.sizeToFit()
+            nsView.invalidateIntrinsicContentSize()
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var currentOrder: PlaylistSortOrder = .nameAscending
+        var onSelect: (PlaylistSortOrder) -> Void
+
+        init(onSelect: @escaping (PlaylistSortOrder) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @MainActor
+        @objc func openMenu(_ sender: NSButton) {
+            let menu = NSMenu()
+            for order in PlaylistSortOrder.allCases {
+                let item = NSMenuItem(title: order.displayName, action: #selector(selectOrder(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = order.rawValue
+                item.state = (order == currentOrder) ? .on : .off
+                menu.addItem(item)
+            }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        }
+
+        @MainActor
+        @objc func selectOrder(_ sender: NSMenuItem) {
+            guard let raw = sender.representedObject as? String,
+                  let order = PlaylistSortOrder(rawValue: raw) else { return }
+            onSelect(order)
+        }
     }
 }

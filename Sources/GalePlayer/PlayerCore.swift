@@ -28,8 +28,19 @@ private final class VolumeWriter: @unchecked Sendable {
     private var latestValue: Double?
     private var inFlight = false
     private var lastDispatchTime: TimeInterval = 0
+    private var lastCompletedTime: TimeInterval = 0
     private var trailingItem: DispatchWorkItem?
     private var count = 0
+
+    var isBusy: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return inFlight || latestValue != nil || trailingItem != nil
+    }
+
+    var lastCompletedAt: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return lastCompletedTime
+    }
 
     var writeCount: Int {
         lock.lock(); defer { lock.unlock() }
@@ -104,7 +115,9 @@ private final class VolumeWriter: @unchecked Sendable {
         lock.unlock()
 
         queue.async { [weak self] in
-            client.setVolumeAsync(value)
+            // 在专用高优先级后台队列同步写入，保证 inFlight 真正等到 mpv 完成处理，
+            // 防止快速拖动时 mpv 内部积压一串异步音量指令。
+            client.setVolume(value)
             self?.finishInFlight()
         }
     }
@@ -112,6 +125,7 @@ private final class VolumeWriter: @unchecked Sendable {
     private func finishInFlight() {
         lock.lock()
         inFlight = false
+        lastCompletedTime = ProcessInfo.processInfo.systemUptime
         if latestValue != nil && trailingItem == nil {
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastDispatchTime >= interval {
@@ -161,13 +175,13 @@ final class PlayerCore: ObservableObject {
     private let volumeWriter = VolumeWriter()
 
     private func scheduleVolumeWrite(_ value: Double) {
-        audio.volumeEchoSuppressionUntil = ProcessInfo.processInfo.systemUptime + 0.18
+        audio.volumeEchoSuppressionUntil = ProcessInfo.processInfo.systemUptime + 0.45
         volumeWriter.push(value)
     }
 
     /// 松手/拖动结束时调用，保证最终音量一定写入 mpv。
     func flushVolume() {
-        audio.volumeEchoSuppressionUntil = ProcessInfo.processInfo.systemUptime + 0.18
+        audio.volumeEchoSuppressionUntil = ProcessInfo.processInfo.systemUptime + 0.45
         volumeWriter.flush()
     }
 
@@ -391,7 +405,11 @@ final class PlayerCore: ObservableObject {
                 syncPublishedPlaybackState()
             }
         case "volume":
-            if audio.isEditingVolume || ProcessInfo.processInfo.systemUptime < audio.volumeEchoSuppressionUntil {
+            let now = ProcessInfo.processInfo.systemUptime
+            if audio.isEditingVolume
+                || volumeWriter.isBusy
+                || now < audio.volumeEchoSuppressionUntil
+                || (now - volumeWriter.lastCompletedAt) < 0.35 {
                 return
             }
             syncFromCore { if let v = value.doubleValue { volume = v } }
@@ -674,18 +692,20 @@ final class PlayerCore: ObservableObject {
         ) { [weak self] note in
             guard let delta = note.userInfo?["delta"] as? CGFloat else { return }
             let isMiddleDrag = (note.userInfo?["isMiddleDrag"] as? Bool) ?? false
-            Task { @MainActor [weak self] in
+            let precise = (note.userInfo?["precise"] as? Bool) ?? false
+            MainActor.assumeIsolated {
                 if isMiddleDrag {
                     self?.adjustVolume(byMiddleDrag: delta)
                 } else {
-                    self?.adjustVolume(byWheel: Double(delta))
+                    self?.adjustVolume(byWheel: Double(delta), precise: precise)
                 }
             }
         }
         let volumeEnd = NotificationCenter.default.addObserver(
             forName: .galeVolumeWheelEnd, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
+                self?.wheelVolumeAccumulator = 0
                 self?.flushVolume()
             }
         }
@@ -693,7 +713,7 @@ final class PlayerCore: ObservableObject {
             forName: .galeSeekWheel, object: nil, queue: .main
         ) { [weak self] note in
             guard let delta = note.userInfo?["delta"] as? CGFloat else { return }
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.seek(byWheel: Double(delta))
             }
         }
@@ -1248,13 +1268,27 @@ final class PlayerCore: ObservableObject {
 
     // MARK: - 滚轮 / 中键
 
-    /// 垂直滚轮（默认）：调音量（不每次 sync flush，由 16ms trailing timer 送达末值）。
-    func adjustVolume(byWheel delta: Double) {
-        let step = delta > 0 ? 5.0 : -5.0
-        let target = min(max(volume + step, 0), 200)
-        volume = target
-        if isMuted && target > 0 { isMuted = false }
-        showToast("音量 \(Int(target))%")
+    private var wheelVolumeAccumulator: Double = 0
+
+    /// 垂直滚轮（默认）：调音量；精确触控板按小步累积整数百分比，传统滚轮按 5% 步进。
+    func adjustVolume(byWheel delta: Double, precise: Bool = false) {
+        if precise {
+            wheelVolumeAccumulator += delta * 0.4
+            let whole = Int(wheelVolumeAccumulator.rounded(.towardZero))
+            guard whole != 0 else { return }
+            wheelVolumeAccumulator -= Double(whole)
+            let target = min(max((volume + Double(whole)).rounded(), 0), 200)
+            volume = target
+            if isMuted && target > 0 { isMuted = false }
+            showToast("音量 \(Int(target))%")
+        } else {
+            let step = delta > 0 ? 5.0 : -5.0
+            let target = min(max((volume + step).rounded(), 0), 200)
+            volume = target
+            if isMuted && target > 0 { isMuted = false }
+            flushVolume()
+            showToast("音量 \(Int(target))%")
+        }
     }
 
     /// 横向滚轮 / ⇧+滚轮：跳进度，步长用设置里的「快进/快退秒数」。
@@ -1270,7 +1304,7 @@ final class PlayerCore: ObservableObject {
     func adjustVolume(byMiddleDrag deltaY: CGFloat) {
         guard deltaY != 0 else { return }
         let percentPerPoint: CGFloat = 0.5
-        let target = min(max(volume + Double(deltaY * percentPerPoint), 0), 200)
+        let target = min(max((volume + Double(deltaY * percentPerPoint)).rounded(), 0), 200)
         volume = target
         if isMuted && target > 0 { isMuted = false }
         showToast("音量 \(Int(target))%")

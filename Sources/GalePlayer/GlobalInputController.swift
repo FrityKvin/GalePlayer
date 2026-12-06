@@ -99,10 +99,17 @@ final class GlobalInputController {
     }
 
     private func handleScroll(_ event: NSEvent) -> Bool {
+        // 忽略触控板/Magic Mouse 惯性阶段，避免松手后音量或进度继续过冲
+        if !event.momentumPhase.isEmpty { return true }
+        if event.phase == .ended || event.phase == .cancelled {
+            NotificationCenter.default.post(name: .galeVolumeWheelEnd, object: nil)
+            return true
+        }
+
         let deltaX = event.scrollingDeltaX
         let deltaY = event.scrollingDeltaY
         let shift = event.modifierFlags.contains(.shift)
-        let threshold = 0.5
+        let threshold: CGFloat = event.hasPreciseScrollingDeltas ? 0.5 : 0.01
         let wantsSeek = abs(deltaX) > abs(deltaY) || shift
 
         if wantsSeek {
@@ -117,7 +124,10 @@ final class GlobalInputController {
         guard abs(deltaY) >= threshold else { return false }
         NotificationCenter.default.post(
             name: .galeVolumeWheel, object: nil,
-            userInfo: ["delta": deltaY]
+            userInfo: [
+                "delta": deltaY,
+                "precise": event.hasPreciseScrollingDeltas,
+            ]
         )
         return true
     }
@@ -184,6 +194,16 @@ final class EdgeRevealController: ObservableObject {
 
     /// 是否贴近右缘（驱动箭头显隐）
     @Published private(set) var isNearRightEdge = false
+    /// 是否处于全屏模式（仅全屏下需要右缘感应）
+    var isFullScreen = false {
+        didSet {
+            if !isFullScreen {
+                collapseTask?.cancel()
+                collapseTask = nil
+                if isNearRightEdge { isNearRightEdge = false }
+            }
+        }
+    }
     /// 播放列表是否展开（由外部同步）
     var isPlaylistOpen = false
     /// 外部提供的收起回调
@@ -221,7 +241,13 @@ final class EdgeRevealController: ObservableObject {
     }
 
     private func evaluate(event: NSEvent) {
-        guard let window = event.window ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        guard isFullScreen else { return }
+        // 菜单/弹窗追踪期间不修改 SwiftUI 观察状态，避免中断原生 NSMenu
+        guard RunLoop.current.currentMode != .eventTracking else { return }
+        guard let window = event.window ?? NSApp.keyWindow ?? NSApp.mainWindow,
+              !(window is NSPanel),
+              !String(describing: type(of: window)).hasPrefix("_NS"),
+              !window.title.isEmpty else { return }
         let inWindow = event.locationInWindow
         let frameInWindow = window.contentView?.bounds ?? .zero
         let distanceFromRight = frameInWindow.maxX - inWindow.x

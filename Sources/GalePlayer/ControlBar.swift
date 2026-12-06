@@ -327,11 +327,11 @@ private struct VolumeSliderView: View {
                     .onChanged { value in
                         onDragStart()
                         let r = min(max(0, value.location.x / width), 1)
-                        onChange(Double(r) * 200.0)
+                        onChange((Double(r) * 200.0).rounded())
                     }
                     .onEnded { value in
                         let r = min(max(0, value.location.x / width), 1)
-                        onChange(Double(r) * 200.0)
+                        onChange((Double(r) * 200.0).rounded())
                         onDragEnd()
                     }
             )

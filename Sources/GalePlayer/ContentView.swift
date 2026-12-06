@@ -127,6 +127,7 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.18), value: isFullScreen)
         .onReceive(core.$isFullScreen) { value in
             isFullScreen = value
+            EdgeRevealController.shared.isFullScreen = value
             if !value {
                 overlayVisible = false
                 core.isPlaylistFloating = false   // 退出全屏时收起浮层，避免残留
@@ -138,6 +139,7 @@ struct ContentView: View {
         }
         .onAppear {
             let reveal = EdgeRevealController.shared
+            reveal.isFullScreen = isFullScreen
             reveal.isPlaylistOpen = core.isPlaylistFloating
             reveal.start(window: NSApp.keyWindow)
             // 自动缩回：控制器判定鼠标离开足够远时回调这里

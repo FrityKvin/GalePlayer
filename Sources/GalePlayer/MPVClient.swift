@@ -117,6 +117,8 @@ final class MPVClient: @unchecked Sendable {
         setOption("screenshot-format", "png")
         setOption("screenshot-tag-colorspace", "yes")
         setOption("volume-max", "200")
+        // 缩短音频软缓冲（默认 200ms → 50ms），让音量拖动/滚轮调节听感即时生效
+        setOption("audio-buffer", "0.05")
 
         // 内存：限制解复用器的读取缓存。mpv 默认 demuxer-max-bytes=150MiB，
         // 对本地文件是纯浪费（实测播放一个 58MB 的文件时占用 220MB）。
