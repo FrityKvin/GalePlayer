@@ -200,4 +200,27 @@ final class PlaylistExportTests: XCTestCase {
         XCTAssertEqual(lines[xIndex + 1], "#GALE-CHAPTERS:00:00:03")
         XCTAssertEqual(lines[yIndex + 1], "#GALE-CHAPTERS:00:00:07")
     }
+
+    func testExportWithCountsThrowingMatchesJsonAndM3U8() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gale-export-throw-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let file = try makeRealFile(in: directory, named: "clip.mp4")
+        let items = [PlaylistNode(name: "clip.mp4", url: file, isFolder: false, isFavorite: true)]
+        let books = [ChapterBook(mediaKey: MediaKey.make(for: file), title: "clip", times: [12, 45])]
+
+        let jsonResult = try PlaylistExporter.exportWithCountsThrowing(
+            items: items, books: books, format: .json, exportedAt: fixedDate
+        )
+        XCTAssertFalse(jsonResult.data.isEmpty)
+        XCTAssertEqual(jsonResult.counts, PlaylistExporter.Counts(media: 1, withChapters: 1, chapters: 2, favorites: 1))
+
+        let m3u8Result = try PlaylistExporter.exportWithCountsThrowing(
+            items: items, books: books, format: .m3u8, exportedAt: fixedDate
+        )
+        XCTAssertFalse(m3u8Result.data.isEmpty)
+        XCTAssertEqual(m3u8Result.counts, PlaylistExporter.Counts(media: 1, withChapters: 1, chapters: 2, favorites: 1))
+    }
 }

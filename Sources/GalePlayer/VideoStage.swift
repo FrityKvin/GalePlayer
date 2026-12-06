@@ -46,7 +46,7 @@ struct MPVVideoView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> MPVGLView {
         let view = MPVGLView.make()
-        view.onClick = { [weak core] in core?.togglePlay() }
+        view.onClick = { [weak core] in core?.togglePlay(fromVideoClick: true) }
         view.onDoubleClick = { [weak core] in core?.toggleFullScreen() }
         // 滚轮：纵向调音量，横向（或 ⇧+纵向）调进度；步长用设置里的秒数
         view.onVolumeWheel = { [weak core] delta in

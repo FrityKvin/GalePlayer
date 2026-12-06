@@ -16,6 +16,10 @@ final class UpdateChecker: ObservableObject {
     /// 单例：菜单和启动流程都要用，各自建实例会各自记时间戳。
     static let shared = UpdateChecker()
 
+    private init() {
+        self.automaticCheckEnabled = defaults.object(forKey: Key.automatic) as? Bool ?? true
+    }
+
     /// 发布仓库。改动仓库地址只需要改这一处。
     /// 测试/开发时可用环境变量 GALE_UPDATE_REPO 覆盖（如指向有 release 的仓库）。
     nonisolated static var repository: String {
@@ -39,9 +43,8 @@ final class UpdateChecker: ObservableObject {
         static let automatic = "update.automaticEnabled"
     }
 
-    var automaticCheckEnabled: Bool {
-        get { defaults.object(forKey: Key.automatic) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Key.automatic) }
+    @Published var automaticCheckEnabled: Bool {
+        didSet { defaults.set(automaticCheckEnabled, forKey: Key.automatic) }
     }
 
     private var skippedVersion: String? {
@@ -87,9 +90,9 @@ final class UpdateChecker: ObservableObject {
                     self.presentIfNewer(release: release, automatic: false)
                 case .upToDate:
                     core.showToast("已是最新版本（\(Self.currentVersion)）")
-                case .skipped(let version):
+                case .skipped:
                     // 忽略过的版本手动检查时也要再提，给用户反悔的机会
-                    self.presentUpdateAlert(release: release, skippedVersion: version)
+                    self.presentUpdateAlert(release: release, skippedVersion: nil)
                 case .malformed:
                     core.showToast("版本信息格式异常，请到发布页查看")
                 }

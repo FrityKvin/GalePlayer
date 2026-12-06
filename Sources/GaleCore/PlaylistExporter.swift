@@ -60,12 +60,24 @@ public enum PlaylistExporter {
         format: PlaylistExportFormat,
         exportedAt: Date = Date()
     ) -> (data: Data, counts: Counts) {
+        (try? exportWithCountsThrowing(
+            items: items,
+            books: books,
+            format: format,
+            exportedAt: exportedAt
+        )) ?? (Data(), Counts())
+    }
+
+    /// 导出并同时返回计数；编码失败时抛出真实错误而非静默返回空数据。
+    public static func exportWithCountsThrowing(
+        items: [PlaylistNode],
+        books: [ChapterBook],
+        format: PlaylistExportFormat,
+        exportedAt: Date = Date()
+    ) throws -> (data: Data, counts: Counts) {
         switch format {
         case .json:
-            if let result = try? jsonWithCounts(items: items, books: books, exportedAt: exportedAt) {
-                return result
-            }
-            return (Data(), Counts())
+            return try jsonWithCounts(items: items, books: books, exportedAt: exportedAt)
         case .m3u8:
             let (m, w, c, f) = statistics(items: items, books: books)
             let text = m3u8(items: items, books: books, exportedAt: exportedAt)

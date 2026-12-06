@@ -186,7 +186,7 @@ struct PlaylistPanel: View {
                         isMissing: PlaylistRow.isMissing(row.node, missingPaths: missingPaths),
                         isExpanded: row.node.resolvedIsFolder && expandedFolders.contains(nodeID),
                         onToggleExpand: { toggleExpansion(nodeID) },
-                        onToggleFavorite: { settings.toggleFavorite([$0]) }
+                        onToggleFavorite: row.node.resolvedIsFolder ? nil : { settings.toggleFavorite([$0]) }
                     )
                     .equatable()
                     .moveDisabled(row.depth > 0)
@@ -221,8 +221,8 @@ struct PlaylistPanel: View {
                 let firstMissing = targetNode.map {
                     PlaylistRow.isMissing($0, missingPaths: settings.missingMediaPaths)
                 } ?? false
-                Button(starred ? "取消星标" : "加星标") { settings.setFavorite(ids, to: !starred) }
                 if let node = targetNode, !node.resolvedIsFolder {
+                    Button(starred ? "取消星标" : "加星标") { settings.setFavorite(ids, to: !starred) }
                     Button("在新窗口打开") {
                         if !MultiInstance.openInNewInstance(node.url) {
                             NSSound.beep()

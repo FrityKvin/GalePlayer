@@ -34,7 +34,7 @@ Download the latest DMG from [Releases](https://github.com/FrityKvin/GalePlayer/
 
 Mark keyframes in any video and jump back anytime:
 
-- `⌘A` Add · `⌘D` Delete · `⌘N` Previous · `⌘P` Next
+- `⌘A` Add · `⌘D` Delete · `⌘P` Previous · `⌘N` Next
 - Keyframe markers displayed directly on the seek bar
 - Keyframes travel with each video file: bundled on playlist export and restored on import
 - **Multi-window sync & data protection**: edits to keyframes and favorites across multiple windows merge safely and sync automatically when returning to a window; importing a playlist merges existing stars and keyframes without overwriting them
@@ -68,19 +68,20 @@ Mark keyframes in any video and jump back anytime:
 | Action | Shortcut |
 |---|---|
 | Play / Pause | Space |
+| Stop | ⌘S |
 | Seek backward / forward N sec | ← / → |
 | Seek backward / forward 60 sec | ⇧← / ⇧→ |
 | Previous / Next video | ⌘↑ / ⌘↓ |
 | Add / Delete keyframe | ⌘A / ⌘D |
-| Previous / Next keyframe | ⌘N / ⌘P |
+| Previous / Next keyframe | ⌘P / ⌘N |
 | Volume up / down | ↑ / ↓ |
 | Mute | ⌘M |
-| Screenshot | ⌘S |
-| Fullscreen | ⌘F |
+| Screenshot | ⇧F5 |
+| Fullscreen | ↩ |
 | Always on top | ⌘T |
 | Rotate clockwise / counterclockwise | ⌥⌘E / ⌘E |
 | Mirror video | ⌘R |
-| Open file / folder | ⌘O / ⇧⌘O |
+| Open file / folder | ⌘O / ⌘F |
 | Export / Import playlist | ⇧⌘E / ⇧⌘I |
 
 All shortcuts can be rebound in **Settings → Shortcuts** (click a field and press a new key combination; press `Esc` to cancel).

@@ -25,6 +25,7 @@ final class ThumbnailCache {
 
         await acquireSlot()
         defer { releaseSlot() }
+        guard !Task.isCancelled else { return nil }
 
         if let cached = cache[url] { return cached }
         if failedURLs.contains(url) { return nil }

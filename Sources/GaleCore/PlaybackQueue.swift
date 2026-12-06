@@ -45,4 +45,23 @@ public struct PlaybackQueue: Sendable {
             index = min(index, max(0, items.count - 1))
         }
     }
+
+    /// Re-syncs the queue order with an updated playlist while preserving the active item index.
+    /// If `currentURL` is non-nil and not present in `newItems` (e.g. standalone file playback),
+    /// the current queue is preserved untouched.
+    public mutating func sync(with newItems: [PlaylistNode], currentURL: URL?) {
+        if let currentURL {
+            let targetPath = Playlist.canonical(currentURL).path
+            guard let foundIndex = newItems.firstIndex(where: {
+                Playlist.canonical($0.url).path == targetPath
+            }) else {
+                return
+            }
+            items = newItems
+            index = foundIndex
+        } else {
+            items = newItems
+            index = newItems.isEmpty ? 0 : min(index, newItems.count - 1)
+        }
+    }
 }

@@ -223,7 +223,7 @@ struct GaleApp: App {
 
                     core.onPlaybackEnded = { [core, settings] in
                         if settings.restartOnEnd {
-                            core.seek(to: 0)
+                            core.replayCurrent()
                         } else {
                             core.playNext()
                         }
@@ -271,9 +271,9 @@ struct GaleCommands: Commands {
             }
             .applying(hotKeys.combo(for: .newWindow))
             Divider()
-            Button("打开文件…") { openFiles() }
+            Button("打开文件…") { core.openFilePanel() }
                 .applying(hotKeys.combo(for: .openFile))
-            Button("打开文件夹…") { openFolder() }
+            Button("打开文件夹…") { core.openFolderPanel() }
                 .applying(hotKeys.combo(for: .openFolder))
             Divider()
             Divider()
@@ -398,23 +398,5 @@ struct GaleCommands: Commands {
         }
 
         CommandGroup(replacing: .saveItem) { }
-    }
-
-    private func openFiles() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = true
-        panel.allowedContentTypes = MediaTypes.all.sorted().compactMap { UTType(filenameExtension: $0) }
-        guard panel.runModal() == .OK else { return }
-        core.open(urls: panel.urls)
-    }
-
-    private func openFolder() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        core.open(urls: [url])
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -144,6 +145,7 @@ final class PlayerCore: ObservableObject {
     }
     @Published private(set) var isLoading = false
     @Published private(set) var isFullScreen = false
+    @Published private(set) var isExportingPlaylist = false
 
     // 音量（转发至 AudioState，由 VolumeWriter 非阻塞异步节流写入 mpv）
     var volume: Double {
@@ -235,6 +237,8 @@ final class PlayerCore: ObservableObject {
     private var videoView: MPVGLView?
     private let chapterStore: ChapterStore
     private let settings: AppSettings
+    private var playbackState = PlaybackStateMachine()
+    private var cancellables: Set<AnyCancellable> = []
     private var isSyncingFromCore = false
     private var lastLoopJump = Date.distantPast
     private var currentSpeed: Double = 1
@@ -251,6 +255,13 @@ final class PlayerCore: ObservableObject {
         self.chapterStore = chapterStore
         self.historyURL = settings.directory.appendingPathComponent("playback-history.json")
         self.history = PlaybackHistory.load(from: historyURL)
+
+        settings.$playlistRevision
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.syncQueueWithPlaylist()
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: - 视图挂载
@@ -284,15 +295,22 @@ final class PlayerCore: ObservableObject {
     @discardableResult
     private func ensureClient() -> MPVClient? {
         if let client { return client }
-        guard let created = MPVClient() else {
+        // 在 MPVClient.init 注册属性观察并启动事件循环之前传入回调，
+        // 并用 DispatchQueue.main.async 保证属性/事件在主线程严格按 FIFO 顺序处理。
+        guard let created = MPVClient(
+            onProperty: { [weak self] name, value in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.handleProperty(name, value) }
+                }
+            },
+            onEvent: { [weak self] event in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.handleEvent(event) }
+                }
+            }
+        ) else {
             statusMessage = "libmpv 初始化失败，请确认已安装 mpv"
             return nil
-        }
-        created.onProperty = { [weak self] name, value in
-            Task { @MainActor in self?.handleProperty(name, value) }
-        }
-        created.onEvent = { [weak self] event in
-            Task { @MainActor in self?.handleEvent(event) }
         }
         client = created
         volumeWriter.setClient(created)
@@ -308,6 +326,8 @@ final class PlayerCore: ObservableObject {
         client?.destroy()
         client = nil
         videoView = nil
+        playbackState.handleStop()
+        syncPublishedPlaybackState()
     }
 
     /// UI 用播放进度时钟：只有观察它的视图（进度条）会随进度重算。
@@ -338,6 +358,16 @@ final class PlayerCore: ObservableObject {
 
     // MARK: - mpv 回调
 
+    private func syncPublishedPlaybackState() {
+        let playing = playbackState.isPlaying
+        if isPlaying != playing {
+            isPlaying = playing
+        }
+        if isLoading != playbackState.isLoading {
+            isLoading = playbackState.isLoading
+        }
+    }
+
     private func handleProperty(_ name: String, _ value: MPVValue) {
         switch name {
         case "time-pos":
@@ -351,7 +381,15 @@ final class PlayerCore: ObservableObject {
         case "duration":
             if let v = value.doubleValue, v.isFinite { duration = v }
         case "pause":
-            if let v = value.boolValue { isPlaying = !v }
+            if let v = value.boolValue {
+                playbackState.handlePauseChanged(v)
+                syncPublishedPlaybackState()
+            }
+        case "idle-active":
+            if let v = value.boolValue {
+                playbackState.handleIdleActiveChanged(v)
+                syncPublishedPlaybackState()
+            }
         case "volume":
             if audio.isEditingVolume || ProcessInfo.processInfo.systemUptime < audio.volumeEchoSuppressionUntil {
                 return
@@ -371,16 +409,25 @@ final class PlayerCore: ObservableObject {
     private func handleEvent(_ event: String) {
         switch event {
         case "file-loaded":
-            isLoading = false
+            let mpvPaused = client?.getFlag("pause")
+            playbackState.handleFileLoaded(mpvPaused: mpvPaused)
+            syncPublishedPlaybackState()
             applyResumePositionIfNeeded()
         case "eof":
+            if let url = currentURL {
+                forgetProgress(for: url)
+            }
+            playbackState.handleEOF()
+            syncPublishedPlaybackState()
             onPlaybackEnded?()
-        case "end-file":
-            // 加载失败/被中断（reason != EOF）：释放 loading 状态。
-            // 注意：这里**不做**缺失推进——文件存在但解码失败（损坏盘/权限）与
-            // 「文件不在了」语义不同，缺失推进只在 loadInto 的存在性守卫里做。
-            isLoading = false
-            isPlaying = false
+        case "end-file-stop":
+            // 切片（loadfile replace）期间上一部影片会发 STOP，此时新片已在加载，忽略。
+            playbackState.handleEndFileStop()
+            syncPublishedPlaybackState()
+        case "end-file-error", "end-file":
+            // 加载失败/被中断（非 replace STOP）：释放 loading 与播放状态。
+            playbackState.handleEndFileError()
+            syncPublishedPlaybackState()
         default:
             break
         }
@@ -529,14 +576,22 @@ final class PlayerCore: ObservableObject {
         }
         missingSkipsThisRound = 0
 
+        // 切换影片前先把当前进度落盘，避免最后 0–3 秒丢失
+        if playbackState.hasActiveMedia, currentURL != nil {
+            saveProgress()
+        }
+
         // 视图尚未挂上时也要能加载（见 ensureClient 的说明）
         guard let client = ensureClient() else { return }
+        videoView?.cancelPendingSingleClick()
         currentURL = node.url
         mediaTitle = node.name
         duration = 0
         setTimePos(0)
-        isLoading = true
+        playbackState.beginLoad()
+        syncPublishedPlaybackState()
         loadChapterBook(for: node.url)
+        client.setPaused(false)
         client.loadFile(node.url)
         settings.recordRecent(node.url)
         lastSavedPosition = nil   // 新文件：让下一次落盘一定生效
@@ -545,19 +600,52 @@ final class PlayerCore: ObservableObject {
 
     // MARK: - 播放控制
 
-    func togglePlay() {
-        client?.togglePause()
+    func togglePlay(fromVideoClick: Bool = false) {
+        if !fromVideoClick {
+            videoView?.cancelPendingSingleClick()
+        }
+        guard playbackState.hasActiveMedia else {
+            if queue.current != nil {
+                playCurrent()
+            }
+            return
+        }
+        let currentlyPaused = client?.getFlag("pause") ?? playbackState.isPaused
+        let targetPaused = !currentlyPaused
+        playbackState.handlePauseChanged(targetPaused)
+        syncPublishedPlaybackState()
+        client?.setPaused(targetPaused)
     }
 
     /// 确定性地设置播放/暂停（自检用，避免盲目 toggle 造成状态漂移）。
     func setPaused(_ paused: Bool) {
+        playbackState.handlePauseChanged(paused)
+        syncPublishedPlaybackState()
         client?.setPaused(paused)
     }
 
     func stop() {
+        videoView?.cancelPendingSingleClick()
+        if playbackState.hasActiveMedia, currentURL != nil {
+            saveProgress()
+        }
         client?.stop()
-        isPlaying = false
+        playbackState.handleStop()
+        syncPublishedPlaybackState()
         setTimePos(0)
+    }
+
+    /// 播完单曲循环：由于 keep-open=no 在 EOF 时已卸载当前文件，需重新加载并清零进度。
+    func replayCurrent() {
+        if let url = currentURL {
+            forgetProgress(for: url)
+        }
+        setTimePos(0)
+        playCurrent()
+    }
+
+    func syncQueueWithPlaylist() {
+        queue.sync(with: settings.orderedMedia, currentURL: currentURL)
     }
 
     func seek(to seconds: Double) {
@@ -722,18 +810,30 @@ final class PlayerCore: ObservableObject {
         client?.getString("hwdec-current")
     }
 
+    private func playerWindow() -> NSWindow? {
+        let candidates = NSApp.windows.filter { win in
+            win.isVisible
+                && !(win is NSPanel)
+                && !String(describing: type(of: win)).hasPrefix("_NS")
+                && !win.title.isEmpty
+                && win.title != "Settings"
+                && win.title != "设置"
+                && !(win.identifier?.rawValue.localizedCaseInsensitiveContains("settings") ?? false)
+        }
+        if let key = NSApp.keyWindow, candidates.contains(where: { $0 === key }) {
+            return key
+        }
+        if let main = NSApp.mainWindow, candidates.contains(where: { $0 === main }) {
+            return main
+        }
+        return candidates.first ?? NSApp.mainWindow ?? NSApp.keyWindow
+    }
+
     func toggleFullScreen() {
         // 必须用**播放器窗口**，不能直接用 keyWindow：
         // 双击画面时若弹出过菜单/面板，keyWindow 可能已经变成别的窗口
         // （表现就是「双击没反应」）。
-        // 直接在 PlayerCore 内挑窗口：排除 AppKit 内部窗口（如全屏转场遮罩），
-        // 否则双击时 keyWindow 可能是那个内部窗口 → toggleFullScreen 无效。
-        let target = NSApp.windows.first { win in
-            win.isVisible
-                && !String(describing: type(of: win)).hasPrefix("_NS")
-                && !win.title.isEmpty
-        } ?? NSApp.keyWindow
-        target?.toggleFullScreen(nil)
+        playerWindow()?.toggleFullScreen(nil)
     }
 
     /// 由 AppDelegate 在窗口全屏状态变化时回写（驱动 UI 切换全屏布局）。
@@ -774,7 +874,8 @@ final class PlayerCore: ObservableObject {
         case .chapterDelete: deleteChapter()
         case .chapterPrevious: goToPreviousChapter()
         case .chapterNext: goToNextChapter()
-        case .openFile, .openFolder: break   // 由菜单的文件面板处理
+        case .openFile: openFilePanel()
+        case .openFolder: openFolderPanel()
         case .newWindow:
             if !MultiInstance.spawn() {
                 statusMessage = "最多同时打开 \(MultiInstance.maxInstances) 个窗口"
@@ -782,11 +883,45 @@ final class PlayerCore: ObservableObject {
         }
     }
 
+    func openFilePanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        panel.allowedContentTypes = MediaTypes.all.sorted().compactMap { UTType(filenameExtension: $0) }
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK else { return }
+            self?.open(urls: panel.urls)
+        }
+        if let window = playerWindow() {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin(completionHandler: handleResponse)
+        }
+    }
+
+    func openFolderPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.open(urls: [url])
+        }
+        if let window = playerWindow() {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin(completionHandler: handleResponse)
+        }
+    }
+
     /// 当前快进/快退秒数（设置里可调 1–60）。
     var seekStepSeconds: Int { settings.seekStepSeconds }
 
     private func applyAlwaysOnTop() {
-        NSApp.keyWindow?.level = isAlwaysOnTop ? .floating : .normal
+        playerWindow()?.level = isAlwaysOnTop ? .floating : .normal
     }
 
     // MARK: - 关键帧
@@ -949,51 +1084,84 @@ final class PlayerCore: ObservableObject {
     }
 
     func exportPlaylist() {
+        guard !isExportingPlaylist else { return }
+
         settings.reloadIfChangedOnDisk()
         _ = chapterStore.reloadIfChangedOnDisk()
 
         let items = settings.playlistItems
-        guard !items.isEmpty else {
+        guard !items.isEmpty, settings.mediaCount > 0 else {
             statusMessage = "播放列表是空的"
             return
         }
 
-        let books = chapterStore.allBooks()
-        Task { @MainActor [weak self] in
+        isExportingPlaylist = true
+
+        let panel = NSSavePanel()
+        panel.title = "导出播放列表"
+        panel.nameFieldStringValue = "Gale 播放列表.json"
+        var types: [UTType] = [.json]
+        if let m3u8Type = UTType(filenameExtension: "m3u8") {
+            types.append(m3u8Type)
+        }
+        panel.allowedContentTypes = types
+        panel.canCreateDirectories = true
+        panel.message = "共 \(settings.mediaCount) 项媒体；文件夹层级、星标与关键帧将一并写入文件，之后可再导入。"
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self else { return }
-            let preview = await Task.detached(priority: .userInitiated) {
-                PlaylistExporter.exportWithCounts(items: items, books: books, format: .json)
-            }.value
-            let stats = preview.counts
-
-            let panel = NSSavePanel()
-            panel.title = "导出播放列表"
-            panel.nameFieldStringValue = "Gale 播放列表.json"
-            panel.allowedContentTypes = [.json]
-            panel.message = "共 \(stats.media) 项媒体，其中 \(stats.withChapters) 项带关键帧（"
-                + "\(stats.chapters) 个位置）；层级、星标与关键帧都会写进文件，之后可再导入。"
-
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-
-            let format = PlaylistExportFormat.inferred(from: url)
-            let data: Data
-            if format == .json {
-                data = preview.data
-            } else {
-                data = await Task.detached(priority: .userInitiated) {
-                    PlaylistExporter.exportWithCounts(items: items, books: books, format: format).data
-                }.value
-            }
-            guard !data.isEmpty else {
-                self.statusMessage = "导出失败：生成内容为空"
+            guard response == .OK, let url = panel.url else {
+                self.isExportingPlaylist = false
                 return
             }
-            do {
-                try data.write(to: url, options: .atomic)
-                self.statusMessage = "已导出 \(stats.media) 项 / \(stats.chapters) 个关键帧 → \(url.lastPathComponent)"
-            } catch {
-                self.statusMessage = "导出失败：\(error.localizedDescription)"
+
+            self.showToast("正在导出播放列表…")
+            let currentItems = self.settings.playlistItems
+            let books = self.chapterStore.allBooks()
+            let format = PlaylistExportFormat.inferred(from: url)
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.isExportingPlaylist = false }
+                do {
+                    let result = try await Task.detached(priority: .userInitiated) {
+                        let exported = try PlaylistExporter.exportWithCountsThrowing(
+                            items: currentItems,
+                            books: books,
+                            format: format
+                        )
+                        guard !exported.data.isEmpty else {
+                            throw CocoaError(.fileWriteUnknown)
+                        }
+                        do {
+                            try exported.data.write(to: url, options: .atomic)
+                        } catch {
+                            try exported.data.write(to: url, options: [])
+                        }
+                        return exported.counts
+                    }.value
+                    self.statusMessage = "已导出 \(result.media) 项 / \(result.chapters) 个关键帧 → \(url.lastPathComponent)"
+                } catch {
+                    let msg = "导出失败：\(error.localizedDescription)"
+                    self.statusMessage = msg
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "导出播放列表失败"
+                    alert.informativeText = error.localizedDescription
+                    if let window = self.playerWindow() {
+                        alert.beginSheetModal(for: window) { _ in }
+                    } else {
+                        alert.runModal()
+                    }
+                }
             }
+        }
+
+        if let window = playerWindow() {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin(completionHandler: handleResponse)
         }
     }
 

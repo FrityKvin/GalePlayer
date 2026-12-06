@@ -18,6 +18,7 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var updateChecker = UpdateChecker.shared
 
     var body: some View {
         Form {
@@ -62,10 +63,7 @@ private struct GeneralSettings: View {
                     .foregroundStyle(.tertiary)
             }
             Section("更新") {
-                Toggle("启动时自动检查更新（每天最多一次）", isOn: Binding(
-                    get: { UpdateChecker.shared.automaticCheckEnabled },
-                    set: { UpdateChecker.shared.automaticCheckEnabled = $0 }
-                ))
+                Toggle("启动时自动检查更新（每天最多一次）", isOn: $updateChecker.automaticCheckEnabled)
                 LabeledContent("当前版本", value: UpdateChecker.currentVersion)
                 LabeledContent("更新来源", value: "GitHub · \(UpdateChecker.repository)")
             }
@@ -92,6 +90,7 @@ private struct GeneralSettings: View {
 
 private struct HotKeySettings: View {
     @EnvironmentObject private var hotKeys: HotKeyStore
+    @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -142,8 +141,14 @@ private struct HotKeySettings: View {
         let conflict = combo.flatMap { hotKeys.conflictingAction(for: $0, excluding: action) }
         let customized = hotKeys.isCustomized(action)
 
+        let title: String = switch action {
+        case .seekBackward: "快退 \(settings.seekStepSeconds) 秒"
+        case .seekForward: "快进 \(settings.seekStepSeconds) 秒"
+        default: action.title
+        }
+
         return HStack(spacing: 10) {
-            Text(action.title)
+            Text(title)
                 .font(.callout)
             if customized {
                 Text("已改")
@@ -197,8 +202,8 @@ private struct PlaylistSettings: View {
                     set: { settings.setClearOnExit($0) }
                 ))
                 Toggle("退出时清空最近播放", isOn: Binding(
-                    get: { settings.clearOnExit },
-                    set: { settings.setClearOnExit($0) }
+                    get: { settings.clearRecentsOnExit },
+                    set: { settings.setClearRecentsOnExit($0) }
                 ))
             }
             Section("显示") {

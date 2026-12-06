@@ -264,4 +264,52 @@ final class PlaylistTests: XCTestCase {
         XCTAssertEqual(playlist.items.count, 1, "同一文件夹重复拖入应只剩 1 个 toggle")
         XCTAssertEqual(playlist.orderedMedia.count, 1, "媒体项不应翻倍")
     }
+
+    func testClearOnExitAndClearRecentsOnExitIndependent() throws {
+        let dir1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gale-clear1-\(UUID().uuidString)")
+        let dir2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gale-clear2-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: dir1)
+            try? FileManager.default.removeItem(at: dir2)
+        }
+
+        let p1 = Playlist(directory: dir1)
+        p1.add(files: [URL(fileURLWithPath: "/tmp/ep1.mkv")])
+        p1.recordRecent(URL(fileURLWithPath: "/tmp/ep1.mkv"))
+        p1.setClearOnExit(true)
+        p1.setClearRecentsOnExit(false)
+        p1.prepareForExit()
+        XCTAssertTrue(p1.items.isEmpty, "clearOnExit=true 应清空播放列表")
+        XCTAssertEqual(p1.recents.count, 1, "clearRecentsOnExit=false 应保留最近播放")
+
+        let p2 = Playlist(directory: dir2)
+        p2.add(files: [URL(fileURLWithPath: "/tmp/ep2.mkv")])
+        p2.recordRecent(URL(fileURLWithPath: "/tmp/ep2.mkv"))
+        p2.setClearOnExit(false)
+        p2.setClearRecentsOnExit(true)
+        p2.prepareForExit()
+        XCTAssertEqual(p2.items.count, 1, "clearOnExit=false 应保留播放列表")
+        XCTAssertTrue(p2.recents.isEmpty, "clearRecentsOnExit=true 应清空最近播放")
+    }
+
+    func testPlaybackQueueSyncPreservesCurrentItemAfterReorder() throws {
+        let a = PlaylistNode(name: "a.mp4", url: URL(fileURLWithPath: "/tmp/a.mp4"), isFolder: false)
+        let b = PlaylistNode(name: "b.mp4", url: URL(fileURLWithPath: "/tmp/b.mp4"), isFolder: false)
+        let c = PlaylistNode(name: "c.mp4", url: URL(fileURLWithPath: "/tmp/c.mp4"), isFolder: false)
+
+        var queue = PlaybackQueue(items: [a, b, c], startAt: 0)
+        // 重排顺序为 [c, a, b]，当前正在播 a.mp4
+        queue.sync(with: [c, a, b], currentURL: a.url)
+        XCTAssertEqual(queue.items.map(\.name), ["c.mp4", "a.mp4", "b.mp4"])
+        XCTAssertEqual(queue.index, 1)
+        XCTAssertEqual(queue.current?.name, "a.mp4")
+
+        // 若播放的是列表外的独立文件，不应覆盖队列
+        let standalone = URL(fileURLWithPath: "/tmp/outside.mp4")
+        queue.sync(with: [c, b], currentURL: standalone)
+        XCTAssertEqual(queue.items.map(\.name), ["c.mp4", "a.mp4", "b.mp4"])
+        XCTAssertEqual(queue.index, 1)
+    }
 }

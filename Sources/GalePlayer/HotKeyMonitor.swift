@@ -55,8 +55,8 @@ final class HotKeyMonitor {
 
     /// 返回 true 表示已消费该按键。
     private func consume(characters: String?, keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
-        // 正在输入文字时不管（否则打字会被快捷键吃掉）
-        if isTextInputFocused() { return false }
+        // 模态弹窗、保存/打开面板、输入框或快捷键录制态中一律放行
+        if isInputBlockedByModalOrEditor() { return false }
 
         // 系统保留组合：⌘Q 交给菜单（退出必须永远由系统处理），⌘W/⌘Space/⌘` 一律不碰
         if flags.contains(.command) {
@@ -85,9 +85,14 @@ final class HotKeyMonitor {
         return true
     }
 
-    /// 当前第一响应者是否是文本输入（设置页输入框）。
-    private func isTextInputFocused() -> Bool {
-        guard let responder = NSApp.keyWindow?.firstResponder else { return false }
-        return responder is NSTextView || responder is NSTextField
+    /// 当前是否处于模态面板（保存/打开/弹窗）、附着 Sheet、文本输入或快捷键录制态。
+    private func isInputBlockedByModalOrEditor() -> Bool {
+        if NSApp.modalWindow != nil { return true }
+        guard let keyWindow = NSApp.keyWindow else { return false }
+        if keyWindow is NSPanel || keyWindow.attachedSheet != nil { return true }
+        guard let responder = keyWindow.firstResponder else { return false }
+        if responder is NSTextView || responder is NSTextField { return true }
+        if let recorder = responder as? ShortcutButton, recorder.isRecording { return true }
+        return false
     }
 }

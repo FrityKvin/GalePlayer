@@ -230,6 +230,11 @@ final class EdgeRevealController: ObservableObject {
         if near != isNearRightEdge { isNearRightEdge = near }
 
         guard isPlaylistOpen else { return }
+        if NSApp.modalWindow != nil || window.attachedSheet != nil {
+            collapseTask?.cancel()
+            collapseTask = nil
+            return
+        }
         if near {
             collapseTask?.cancel()
             collapseTask = nil

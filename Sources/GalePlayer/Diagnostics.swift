@@ -101,7 +101,7 @@ final class DiagnosticDelegate: NSObject, NSApplicationDelegate {
         client.onEvent = { event in
             switch event {
             case "file-loaded": loaded.signal()
-            case "eof", "end-file": ended.signal()
+            case "eof", "end-file", "end-file-stop", "end-file-error": ended.signal()
             default: break
             }
         }

@@ -104,6 +104,8 @@ public final class Playlist: @unchecked Sendable {
         public var recents: [URL] = []
         /// 退出时清空列表
         public var clearOnExit: Bool = false
+        /// 退出时清空最近播放（nil 时回退跟随 clearOnExit 以兼容旧配置）
+        public var clearRecentsOnExit: Bool? = nil
         /// 打开文件时清空列表
         public var clearOnOpen: Bool = false
         /// 播放列表自动隐藏秒数（0 = 不自动隐藏）
@@ -115,7 +117,7 @@ public final class Playlist: @unchecked Sendable {
         public init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case items, recents, clearOnExit, clearOnOpen, autoHideSeconds, imageMode, sortOrder
+            case items, recents, clearOnExit, clearRecentsOnExit, clearOnOpen, autoHideSeconds, imageMode, sortOrder
         }
 
         public init(from decoder: Decoder) throws {
@@ -123,6 +125,7 @@ public final class Playlist: @unchecked Sendable {
             items = try container.decodeIfPresent([PlaylistNode].self, forKey: .items) ?? []
             recents = try container.decodeIfPresent([URL].self, forKey: .recents) ?? []
             clearOnExit = try container.decodeIfPresent(Bool.self, forKey: .clearOnExit) ?? false
+            clearRecentsOnExit = try container.decodeIfPresent(Bool.self, forKey: .clearRecentsOnExit)
             clearOnOpen = try container.decodeIfPresent(Bool.self, forKey: .clearOnOpen) ?? false
             autoHideSeconds = try container.decodeIfPresent(Double.self, forKey: .autoHideSeconds) ?? 3
             imageMode = try container.decodeIfPresent(Bool.self, forKey: .imageMode) ?? false
@@ -167,6 +170,10 @@ public final class Playlist: @unchecked Sendable {
 
     public func setClearOnExit(_ value: Bool) {
         mutate { $0.clearOnExit = value }
+    }
+
+    public func setClearRecentsOnExit(_ value: Bool) {
+        mutate { $0.clearRecentsOnExit = value }
     }
 
     public func setClearOnOpen(_ value: Bool) {
@@ -722,7 +729,7 @@ public final class Playlist: @unchecked Sendable {
 
     // MARK: - 磁盘（跨进程 FileLock 增量合并 + 后台串行写）
 
-    private func mutate(_ operation: @escaping (inout Storage) -> Void) {
+    private func mutate(_ operation: @escaping @Sendable (inout Storage) -> Void) {
         lock.lock()
         operation(&storage)
         let snapshot = storage
@@ -867,6 +874,8 @@ public final class Playlist: @unchecked Sendable {
         let s = settings
         if s.clearOnExit {
             clear()
+        }
+        if s.clearRecentsOnExit ?? s.clearOnExit {
             clearRecents()
         }
         flushSync()

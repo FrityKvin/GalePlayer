@@ -62,6 +62,7 @@ final class MPVClient: @unchecked Sendable {
         ("media-title", MPV_FORMAT_STRING),
         ("eof-reached", MPV_FORMAT_FLAG),
         ("core-idle", MPV_FORMAT_FLAG),
+        ("idle-active", MPV_FORMAT_FLAG),
     ]
 
     // MARK: - 生命周期
@@ -72,9 +73,16 @@ final class MPVClient: @unchecked Sendable {
     /// 注意：不使用 `wid`。mpv 0.39 起移除了 macOS 的 NSView 嵌入（旧 cocoa 后端被删），
     /// `wid` 会被忽略并导致 mpv 自开一个独立窗口。macOS 上唯一正确的嵌入方式是
     /// libmpv render API（`vo=libmpv` + `mpv_render_context_*`），由 `MPVGLView` 驱动。
-    init?(verbose: Bool = false, extraOptions: [String: String] = [:]) {
+    init?(
+        verbose: Bool = false,
+        extraOptions: [String: String] = [:],
+        onProperty: (@Sendable (String, MPVValue) -> Void)? = nil,
+        onEvent: (@Sendable (String) -> Void)? = nil
+    ) {
         guard let handle = mpv_create() else { return nil }
         self.handle = handle
+        self.onProperty = onProperty
+        self.onEvent = onEvent
 
         // 排障：GALE_MPV_TRACE=1 强制打开 mpv 详细日志（写到 /tmp/gale-mpv.log）。
         let trace = verbose || ProcessInfo.processInfo.environment["GALE_MPV_TRACE"] == "1"
@@ -209,9 +217,16 @@ final class MPVClient: @unchecked Sendable {
             case MPV_EVENT_END_FILE:
                 if let raw = event.data {
                     let endFile = raw.assumingMemoryBound(to: mpv_event_end_file.self).pointee
-                    onEvent?(endFile.reason == MPV_END_FILE_REASON_EOF ? "eof" : "end-file")
+                    switch endFile.reason {
+                    case MPV_END_FILE_REASON_EOF:
+                        onEvent?("eof")
+                    case MPV_END_FILE_REASON_STOP:
+                        onEvent?("end-file-stop")
+                    default:
+                        onEvent?("end-file-error")
+                    }
                 } else {
-                    onEvent?("end-file")
+                    onEvent?("end-file-error")
                 }
             default:
                 break

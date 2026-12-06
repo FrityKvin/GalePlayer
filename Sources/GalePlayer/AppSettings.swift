@@ -17,6 +17,7 @@ final class AppSettings: ObservableObject {
 
     @Published var imageMode: Bool = false { didSet { playlist.imageMode = imageMode } }
     @Published var clearOnExit: Bool = false
+    @Published var clearRecentsOnExit: Bool = false
     @Published var clearOnOpen: Bool = false
     @Published var restartOnEnd: Bool = false
     @Published var screenshotDirectory: URL
@@ -29,6 +30,7 @@ final class AppSettings: ObservableObject {
 
     private enum Key {
         static let clearOnExit = "clearOnExit"
+        static let clearRecentsOnExit = "clearRecentsOnExit"
         static let clearOnOpen = "clearOnOpen"
         static let screenshotDir = "screenshotDirectory"
         static let restartOnEnd = "restartOnEnd"
@@ -40,7 +42,13 @@ final class AppSettings: ObservableObject {
         self.playlist = Playlist(directory: directory)
         self.imageMode = playlist.imageMode
         self.sortOrder = playlist.sortOrder
-        self.clearOnExit = defaults.bool(forKey: Key.clearOnExit)
+        let storedClearOnExit = defaults.bool(forKey: Key.clearOnExit)
+        self.clearOnExit = storedClearOnExit
+        if defaults.object(forKey: Key.clearRecentsOnExit) != nil {
+            self.clearRecentsOnExit = defaults.bool(forKey: Key.clearRecentsOnExit)
+        } else {
+            self.clearRecentsOnExit = storedClearOnExit
+        }
         self.clearOnOpen = defaults.bool(forKey: Key.clearOnOpen)
         self.restartOnEnd = defaults.bool(forKey: Key.restartOnEnd)
         let storedStep = defaults.integer(forKey: Key.seekStep)
@@ -50,6 +58,16 @@ final class AppSettings: ObservableObject {
             ?? FileManager.default.homeDirectoryForCurrentUser
         let saved = defaults.string(forKey: Key.screenshotDir)
         self.screenshotDirectory = saved.map { URL(fileURLWithPath: $0) } ?? pictures.appendingPathComponent("Gale")
+
+        if playlist.settings.clearOnExit != self.clearOnExit {
+            playlist.setClearOnExit(self.clearOnExit)
+        }
+        if playlist.settings.clearRecentsOnExit != self.clearRecentsOnExit {
+            playlist.setClearRecentsOnExit(self.clearRecentsOnExit)
+        }
+        if playlist.settings.clearOnOpen != self.clearOnOpen {
+            playlist.setClearOnOpen(self.clearOnOpen)
+        }
 
         refresh()
         // 启动异步探测缺失文件，不阻塞主线程启动
@@ -229,11 +247,19 @@ final class AppSettings: ObservableObject {
     func setClearOnExit(_ value: Bool) {
         clearOnExit = value
         defaults.set(value, forKey: Key.clearOnExit)
+        playlist.setClearOnExit(value)
+    }
+
+    func setClearRecentsOnExit(_ value: Bool) {
+        clearRecentsOnExit = value
+        defaults.set(value, forKey: Key.clearRecentsOnExit)
+        playlist.setClearRecentsOnExit(value)
     }
 
     func setClearOnOpen(_ value: Bool) {
         clearOnOpen = value
         defaults.set(value, forKey: Key.clearOnOpen)
+        playlist.setClearOnOpen(value)
     }
 
     func setRestartOnEnd(_ value: Bool) {

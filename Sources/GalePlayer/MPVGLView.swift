@@ -172,6 +172,7 @@ final class MPVGLView: NSOpenGLView, @unchecked Sendable {
     /// （表现为「切一次全屏后画面不再渲染」，且不报 -20，因为压根没尝试创建）。
     func detach() {
         trace("detach() 被调用（ctx=\(renderContext != nil)）")
+        cancelPendingSingleClick()
         guard !isTearingDown else { return }
         isTearingDown = true
 
@@ -211,6 +212,11 @@ final class MPVGLView: NSOpenGLView, @unchecked Sendable {
     /// 否则双击会先触发一次「播放/暂停」，再进全屏 —— 表现为双击后播放状态被反转。
     private var pendingSingleClick: DispatchWorkItem?
     private static let doubleClickWindow: TimeInterval = 0.25
+
+    func cancelPendingSingleClick() {
+        pendingSingleClick?.cancel()
+        pendingSingleClick = nil
+    }
 
     override func mouseUp(with event: NSEvent) {
         if event.clickCount >= 2 {

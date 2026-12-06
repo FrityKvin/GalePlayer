@@ -130,10 +130,15 @@ struct ContentView: View {
             if !value {
                 overlayVisible = false
                 core.isPlaylistFloating = false   // 退出全屏时收起浮层，避免残留
+                EdgeRevealController.shared.isPlaylistOpen = false
             }
+        }
+        .onChange(of: core.isPlaylistFloating) { _, open in
+            EdgeRevealController.shared.isPlaylistOpen = open
         }
         .onAppear {
             let reveal = EdgeRevealController.shared
+            reveal.isPlaylistOpen = core.isPlaylistFloating
             reveal.start(window: NSApp.keyWindow)
             // 自动缩回：控制器判定鼠标离开足够远时回调这里
             reveal.onShouldCollapse = {
