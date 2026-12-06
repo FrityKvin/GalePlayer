@@ -151,17 +151,21 @@ final class FullScreenObserver: @unchecked Sendable {
         playerWindow()?.styleMask.contains(.fullScreen) ?? false
     }
 
-    /// 找出真正的播放窗口：排除 AppKit 内部窗口（`_NS...`）与无标题的辅助窗口。
+    /// 找出真正的播放窗口：排除 AppKit 内部窗口（`_NS...`）、Popover/Panel 子窗口与设置窗口。
     @MainActor
     private static func playerWindow() -> NSWindow? {
-        if let key = NSApp.keyWindow, !isInternalWindow(key) { return key }
-        if let main = NSApp.mainWindow, !isInternalWindow(main) { return main }
-        return NSApp.windows.first { $0.isVisible && !isInternalWindow($0) && !$0.title.isEmpty }
+        if let key = NSApp.keyWindow, isPlayerCandidate(key) { return key }
+        if let main = NSApp.mainWindow, isPlayerCandidate(main) { return main }
+        return NSApp.windows.first { $0.isVisible && isPlayerCandidate($0) }
     }
 
     @MainActor
-    private static func isInternalWindow(_ window: NSWindow) -> Bool {
-        String(describing: type(of: window)).hasPrefix("_NS")
+    private static func isPlayerCandidate(_ window: NSWindow) -> Bool {
+        if String(describing: type(of: window)).hasPrefix("_NS") { return false }
+        if window is NSPanel || window.parent != nil { return false }
+        if !window.styleMask.contains(.titled) || window.title.isEmpty { return false }
+        if window.identifier?.rawValue.contains("Settings") == true || window.title == "设置" { return false }
+        return true
     }
 
     deinit {

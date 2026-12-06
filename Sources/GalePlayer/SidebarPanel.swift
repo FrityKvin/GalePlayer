@@ -94,6 +94,7 @@ struct PlaylistPanel: View {
     @State private var selection: PlaylistNode.ID?
     @State private var expandedFolders: Set<PlaylistNode.ID> = []
     @State private var cachedVisibleRows: [VisibleRow] = []
+    @State private var showingSortPopover = false
 
     var body: some View {
         RenderCounters.playlistPanel += 1   // 资源自检用
@@ -118,10 +119,31 @@ struct PlaylistPanel: View {
                 .foregroundStyle(.secondary)
             Spacer()
 
-            SortOrderMenuButton(sortOrder: settings.sortOrder) { order in
-                settings.setSortOrder(order)
+            Button {
+                showingSortPopover.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 10))
+                    Text(settings.sortOrder.shortLabel)
+                        .font(.system(size: 11))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .fixedSize()
+            .help("文件夹内影片排序方式（不影响文件夹顺序）")
+            .popover(isPresented: $showingSortPopover, arrowEdge: .bottom) {
+                SortOrderPopoverContent(currentOrder: settings.sortOrder) { order in
+                    settings.setSortOrder(order)
+                    showingSortPopover = false
+                }
+            }
 
             // 图文 / 文字两种模式
             Picker("", selection: $settings.imageMode) {
@@ -610,67 +632,51 @@ struct ChapterPanel: View {
     }
 }
 
-/// 原生 AppKit 排序下拉按钮：避免 SwiftUI `Menu` 在 `HSplitView`/悬停刷新下闪开闪关。
-private struct SortOrderMenuButton: NSViewRepresentable {
-    let sortOrder: PlaylistSortOrder
+/// 排序弹出面板：使用 SwiftUI Popover（mouse-up 触发 + 独立 NSPopover 窗口），避免 NSMenu 在列表刷新下闪开闪关。
+private struct SortOrderPopoverContent: View {
+    let currentOrder: PlaylistSortOrder
     let onSelect: (PlaylistSortOrder) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onSelect: onSelect)
-    }
+    @State private var hoveredOrder: PlaylistSortOrder?
 
-    func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(title: sortOrder.shortLabel, target: context.coordinator, action: #selector(Coordinator.openMenu(_:)))
-        button.isBordered = false
-        button.imagePosition = .imageLeading
-        button.font = .systemFont(ofSize: 11)
-        button.contentTintColor = .secondaryLabelColor
-        button.toolTip = "文件夹内影片排序方式（不影响文件夹顺序）"
-        button.sendAction(on: .leftMouseDown)
-        let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
-        button.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: "排序方式")?
-            .withSymbolConfiguration(config)
-        button.sizeToFit()
-        context.coordinator.currentOrder = sortOrder
-        return button
-    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("文件夹内排序方式")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
 
-    func updateNSView(_ nsView: NSButton, context: Context) {
-        context.coordinator.onSelect = onSelect
-        context.coordinator.currentOrder = sortOrder
-        if nsView.title != sortOrder.shortLabel {
-            nsView.title = sortOrder.shortLabel
-            nsView.sizeToFit()
-            nsView.invalidateIntrinsicContentSize()
-        }
-    }
-
-    final class Coordinator: NSObject {
-        var currentOrder: PlaylistSortOrder = .nameAscending
-        var onSelect: (PlaylistSortOrder) -> Void
-
-        init(onSelect: @escaping (PlaylistSortOrder) -> Void) {
-            self.onSelect = onSelect
-        }
-
-        @MainActor
-        @objc func openMenu(_ sender: NSButton) {
-            let menu = NSMenu()
-            for order in PlaylistSortOrder.allCases {
-                let item = NSMenuItem(title: order.displayName, action: #selector(selectOrder(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = order.rawValue
-                item.state = (order == currentOrder) ? .on : .off
-                menu.addItem(item)
+            ForEach(PlaylistSortOrder.allCases, id: \.self) { order in
+                Button {
+                    onSelect(order)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 12)
+                            .opacity(order == currentOrder ? 1 : 0)
+                        Text(order.displayName)
+                            .font(.system(size: 12))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(hoveredOrder == order ? Color.accentColor.opacity(0.15) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    hoveredOrder = hovering ? order : (hoveredOrder == order ? nil : hoveredOrder)
+                }
             }
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
         }
-
-        @MainActor
-        @objc func selectOrder(_ sender: NSMenuItem) {
-            guard let raw = sender.representedObject as? String,
-                  let order = PlaylistSortOrder(rawValue: raw) else { return }
-            onSelect(order)
-        }
+        .padding(6)
+        .frame(width: 196)
     }
 }

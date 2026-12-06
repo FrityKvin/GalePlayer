@@ -89,7 +89,7 @@ final class HotKeyMonitor {
     private func isInputBlockedByModalOrEditor() -> Bool {
         if NSApp.modalWindow != nil { return true }
         guard let keyWindow = NSApp.keyWindow else { return false }
-        if keyWindow is NSPanel || keyWindow.attachedSheet != nil { return true }
+        if keyWindow is NSPanel || keyWindow.parent != nil || keyWindow.attachedSheet != nil { return true }
         guard let responder = keyWindow.firstResponder else { return false }
         if responder is NSTextView || responder is NSTextField { return true }
         if let recorder = responder as? ShortcutButton, recorder.isRecording { return true }
